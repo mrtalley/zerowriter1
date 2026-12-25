@@ -15,7 +15,7 @@
 #
 
 import time
-import keyboard
+import keyinput as keyboard   # evdev-based: picks up Bluetooth keyboards that connect later
 import keymaps
 from PIL import Image, ImageDraw, ImageFont
 from waveshare_epd import epd4in2_V2
