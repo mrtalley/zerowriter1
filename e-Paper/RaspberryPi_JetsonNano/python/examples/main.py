@@ -36,6 +36,17 @@ zero_writer = ZeroWriter()
 try:
   zero_writer.epd = epd4in2_V2.EPD()
   zero_writer.keyboard = keyboard
+
+  # Automatic Bluetooth keyboard pairing. Optional: without it ZeroWriter
+  # still works with keyboards that are already paired, or USB ones.
+  try:
+    import btpair
+    pairer = btpair.KeyboardPairer(on_status=zero_writer.on_pair_status)
+    if pairer.start():
+      zero_writer.pairer = pairer
+  except ImportError as err:
+    print("Bluetooth pairing unavailable:", err)
+
   zero_writer.initialize()
   zero_writer.run()
 

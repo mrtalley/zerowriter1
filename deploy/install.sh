@@ -30,7 +30,7 @@ VENV="$REPO/venv"
 echo "== Installing system packages"
 apt-get update -qq
 apt-get install -y -qq python3-venv python3-pil python3-numpy python3-spidev \
-  python3-rpi-lgpio python3-evdev python3-qrcode
+  python3-rpi-lgpio python3-evdev python3-qrcode python3-dbus python3-gi
 
 echo "== Enabling SPI (for the e-paper display)"
 raspi-config nonint do_spi 0

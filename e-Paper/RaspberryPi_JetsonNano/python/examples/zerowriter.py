@@ -15,6 +15,24 @@ from PIL import Image, ImageDraw, ImageFont
 
 delay = .100 #standard delay v2.2, 2.1 can use 0
 font24 = ImageFont.truetype('Courier Prime.ttf', 18)
+code_font = ImageFont.truetype('Courier Prime.ttf', 44)   # pairing codes
+
+# With no keyboard connected this long after start-up, show the
+# "Connect a keyboard" screen. Gives a trusted keyboard that's already awake
+# time to reconnect on its own first.
+KEYBOARD_GRACE_SECONDS = 8
+
+def wrap_text(draw, text, font, width):
+    # Split text into lines that fit in width pixels, breaking at spaces
+    lines, line = [], ""
+    for word in text.split(" "):
+        candidate = (line + " " + word) if line else word
+        if line and draw.textlength(candidate, font=font) > width:
+            lines.append(line)
+            line = word
+        else:
+            line = candidate
+    return lines + [line]
 
 # Key handlers run on the keyboard thread and redraw the screen directly,
 # while the main loop redraws too. Only one may draw and send to the panel
@@ -186,6 +204,12 @@ class ZeroWriter:
         self.home_status = None       # (wifi, keyboard) shown on it
         self.last_status_check = 0
         self.last_key_time = 0
+        self.pairer = None            # btpair.KeyboardPairer, set by main.py if Bluetooth works
+        self.pair_screen = False      # "Connect a keyboard" screen is showing
+        self.pair_status = {'state': 'idle'}
+        self.pair_dirty = False       # pair_status changed; redraw the screen
+        self.had_keyboard = False     # a keyboard has connected since start-up
+        self.started_at = time.time()
 
     def initialize(self):
         self.epd.init()
@@ -305,7 +329,8 @@ class ZeroWriter:
         # boot, or when a Bluetooth keyboard wakes up). Redraw the home menu
         # when either changes; only while it's idle on screen.
         now = time.time()
-        if (not self.menu_mode or self.menu is not self.home_menu or self.menu.inputMode
+        if (self.pair_screen or not self.menu_mode or self.menu is not self.home_menu
+                or self.menu.inputMode
                 or now - self.last_status_check < 5 or now - self.last_key_time < 2):
             return
         self.last_status_check = now
@@ -314,6 +339,84 @@ class ZeroWriter:
             self.populate_main_menu()
             self.menu.selected_item = selected
             self.menu.display()
+
+    # ---- "Connect a keyboard" screen (automatic Bluetooth pairing) ----
+
+    def on_pair_status(self, status):
+        # Called from the Bluetooth thread; the main loop does the drawing
+        self.pair_status = status
+        self.pair_dirty = True
+
+    def check_keyboard(self):
+        # Show the pairing screen while no keyboard has connected since
+        # start-up, and leave it as soon as one does. A keyboard that drops
+        # out later (e.g. goes to sleep) doesn't bring the screen back: the
+        # writing stays on screen and the keyboard reconnects on a key press.
+        connected = getattr(self.keyboard, 'connected_keyboards', None)
+        if connected is None or self.pairer is None:
+            return
+        if connected():
+            self.had_keyboard = True
+            if self.pair_screen:
+                self.pair_screen = False
+                self.pairer.stop_search()
+                self.show_menu()
+            return
+        if (not self.pair_screen and not self.had_keyboard
+                and time.time() - self.started_at > KEYBOARD_GRACE_SECONDS):
+            self.pair_screen = True
+            self.menu_mode = True        # keep the editor from drawing over it
+            self.pair_dirty = True
+            self.pairer.start_search()
+        if self.pair_screen and self.pair_dirty:
+            self.draw_pair_screen()
+
+    @with_display_lock
+    def draw_pair_screen(self):
+        self.pair_dirty = False
+        status = self.pair_status
+        state = status.get('state')
+        name = status.get('name', 'keyboard')
+        draw = self.display_draw
+        draw.rectangle((0, 0, 400, 300), fill=255)
+        draw.text((10, 8), "Connect a keyboard", font=font24, fill=0)
+        draw.line((10, 34, 390, 34), fill=0)
+
+        def paragraph(text, y, gap=6):
+            for line in wrap_text(draw, text, font24, 380):
+                draw.text((10, y), line, font=font24, fill=0)
+                y += 22
+            return y + gap
+
+        def centered(text, y, font=font24):
+            x = (400 - draw.textlength(text, font=font)) // 2
+            draw.text((x, y), text, font=font, fill=0)
+
+        if state == 'code':
+            y = paragraph("Pairing with %s." % name, 48)
+            y = paragraph("On the keyboard, type this code, then press Enter:", y)
+            centered(status['code'], y + 10, code_font)
+            entered = status.get('entered', 0)
+            if entered:
+                centered("%d of %d typed" % (entered, len(status['code'])), y + 70)
+        else:
+            paired = self.pairer.paired_keyboards()
+            if paired:
+                y = paragraph("Press a key on your keyboard (%s) to wake it up." % paired[0], 48)
+                y = paragraph("Or, to use a new keyboard, turn it on and put it in pairing mode.", y)
+            else:
+                y = paragraph("Turn on your Bluetooth keyboard and put it in pairing mode.", 48)
+                y = paragraph("This is usually a Bluetooth or connect button you hold until a light blinks.", y)
+            messages = {
+                'pairing': "Connecting to %s..." % name,
+                'connecting': "Connecting to %s..." % name,
+                'connected': "Connected to %s." % name,
+                'failed': "Couldn't connect to %s. Put it in pairing mode to try again." % name,
+            }
+            draw.line((10, 226, 390, 226), fill=0)
+            paragraph(messages.get(state, "Looking for keyboards..."), 236)
+
+        self.epd.display_Partial(self.epd.getbuffer(self.display_image))
 
     def populate_load_menu(self):
         self.load_menu.menu_items.clear()
@@ -889,9 +992,11 @@ class ZeroWriter:
             if not self.updating_input_area and not self.menu_mode and self.scrollindex==1:
                 self.update_input_area()
 
+        self.check_keyboard()
         self.refresh_home_status()
 
     def run(self):
+        self.started_at = time.time()
         self.load_file_into_previous_lines("cache.txt")
         # Start on the home menu rather than straight in the editor. Loading
         # asks for an editor redraw; drop it so it doesn't paint over the menu.
