@@ -51,6 +51,8 @@ class RaspberryPi:
         self.SPI = spidev.SpiDev()
 
     def digital_write(self, pin, value):
+        if pin == self.CS_PIN:  # hardware SPI drives CS itself
+            return
         self.GPIO.output(pin, value)
 
     def digital_read(self, pin):
@@ -70,14 +72,14 @@ class RaspberryPi:
         self.GPIO.setwarnings(False)
         self.GPIO.setup(self.RST_PIN, self.GPIO.OUT)
         self.GPIO.setup(self.DC_PIN, self.GPIO.OUT)
-        self.GPIO.setup(self.CS_PIN, self.GPIO.OUT)
+        # self.GPIO.setup(self.CS_PIN, self.GPIO.OUT)  # CS is owned by the SPI driver on newer kernels
         self.GPIO.setup(self.PWR_PIN, self.GPIO.OUT)
         self.GPIO.setup(self.BUSY_PIN, self.GPIO.IN)
         
         self.GPIO.output(self.PWR_PIN, 1)
 
         # SPI device, bus = 0, device = 0
-        self.SPI.open(0, 1)
+        self.SPI.open(0, 0)  # CE0 = GPIO8, the wired CS pin (was CE1 + manual CS)
         self.SPI.max_speed_hz = 90000000
         self.SPI.mode = 0b11
         return 0
@@ -91,7 +93,7 @@ class RaspberryPi:
         self.GPIO.output(self.DC_PIN, 0)
         self.GPIO.output(self.PWR_PIN, 0)
 
-        self.GPIO.cleanup([self.RST_PIN, self.DC_PIN, self.CS_PIN, self.BUSY_PIN, self.PWR_PIN])
+        self.GPIO.cleanup([self.RST_PIN, self.DC_PIN, self.BUSY_PIN, self.PWR_PIN])
 
 implementation = RaspberryPi()
 print("epd.config loaded new")
