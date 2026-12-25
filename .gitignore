@@ -1,0 +1,8 @@
+# Per-device Python environment
+venv/
+
+# Python bytecode
+__pycache__/
+
+# Backups left by patching
+*.orig
