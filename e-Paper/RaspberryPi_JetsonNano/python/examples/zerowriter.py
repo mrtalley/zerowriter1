@@ -5,13 +5,28 @@ import socket
 import shutil
 import signal
 import os
+import re
 import subprocess
+import threading
+import functools
 
 from gmailhandle import GmailCredentials
 from PIL import Image, ImageDraw, ImageFont
 
 delay = .100 #standard delay v2.2, 2.1 can use 0
 font24 = ImageFont.truetype('Courier Prime.ttf', 18)
+
+# Key handlers run on the keyboard thread and redraw the screen directly,
+# while the main loop redraws too. Only one may draw and send to the panel
+# at a time, or the image and the SPI transfer get interleaved.
+display_lock = threading.RLock()
+
+def with_display_lock(method):
+    @functools.wraps(method)
+    def wrapper(*args, **kwargs):
+        with display_lock:
+            return method(*args, **kwargs)
+    return wrapper
 
 class Menu:
     def __init__(self, display_draw, epd, display_image, title=None):
@@ -52,6 +67,7 @@ class Menu:
     def select(self):
         self.menu_items[self.selected_item]['action']()
 
+    @with_display_lock
     def display(self):
 
         self.display_draw.rectangle((0, 0, 400, 300), fill=255)
@@ -101,6 +117,7 @@ class Menu:
         self.getInput("PW", self.input_content)
         return
 
+    @with_display_lock
     def partial_update(self):
         self.display_draw.rectangle((0, 270, 400, 300), fill=255)  # Clear display
         temp_content = self.inputlabel + ": " + self.input_content + self.ending_content
@@ -122,6 +139,7 @@ class Menu:
         time.sleep(delay) 
         self.display()
 
+    @with_display_lock
     def consolemsg(self, text):
         time.sleep(delay)
         self.display_draw.rectangle((0, 0, 400, 300), fill=255)  # Clear display
@@ -164,6 +182,10 @@ class ZeroWriter:
         self.server_address = "not active"
         self.cache_file_path = os.path.join(os.path.dirname(__file__), 'data', 'cache.txt')
         self.doReset = False
+        self.home_menu = None         # the top-level menu (set in initialize)
+        self.home_status = None       # (wifi, keyboard) shown on it
+        self.last_status_check = 0
+        self.last_key_time = 0
 
     def initialize(self):
         self.epd.init()
@@ -183,6 +205,7 @@ class ZeroWriter:
         self.keyboard.on_release(self.handle_key_up, suppress=True)
 
         self.menu = Menu(self.display_draw, self.epd, self.display_image, title="ZeroWriter")
+        self.home_menu = self.menu
         self.populate_main_menu()
 
         self.load_menu = Menu(self.display_draw, self.epd, self.display_image, title="Open a file")
@@ -202,14 +225,21 @@ class ZeroWriter:
 
 
     def get_ssid(self):
-        # Name of the connected Wi-Fi network, or "Not connected"
+        # Name of the connected Wi-Fi network, or "Not connected".
+        # Asks the Wi-Fi device for its connection, then that connection for
+        # its SSID. (The scan list from `nmcli dev wifi` doesn't reliably mark
+        # the active network, and connection names aren't always the SSID.)
+        def nmcli(*args):
+            return subprocess.run(['nmcli', '-t', *args], capture_output=True,
+                                  text=True, timeout=5).stdout
         try:
-            out = subprocess.run(['nmcli', '-t', '-f', 'ACTIVE,SSID', 'dev', 'wifi'],
-                                 capture_output=True, text=True, timeout=5).stdout
-            for line in out.splitlines():
-                active, _, ssid = line.partition(':')
-                if active == 'yes' and ssid:
-                    return ssid.replace('\\:', ':')
+            for line in nmcli('-f', 'TYPE,STATE,CONNECTION', 'device').splitlines():
+                # -t output separates fields with ':' and escapes ':' in values as '\:'
+                fields = [f.replace('\\:', ':') for f in re.split(r'(?<!\\):', line)]
+                if len(fields) == 3 and fields[0] == 'wifi' and fields[1] == 'connected':
+                    ssid = nmcli('-g', '802-11-wireless.ssid', 'connection', 'show',
+                                 fields[2]).strip().replace('\\:', ':')
+                    return ssid or fields[2]
         except Exception as e:
             print("error getting current SSID:", e)
         return "Not connected"
@@ -258,15 +288,32 @@ class ZeroWriter:
         # Home menu: shown at boot and whenever Esc is pressed while writing.
         # Gmail, QR code and the file server are left out until they're
         # reworked (email is planned as "Email this" in the file menu).
-        self.menu.menu_items.clear()
-        self.menu.addItem("Write", lambda: self.hide_menu(), None)
-        self.menu.addItem("New document", lambda: self.new_file(), None)
-        self.menu.addItem("Save as...", lambda: self.menu.save_as(), lambda: self.save_as_file(self.menu.input_content))
-        self.menu.addItem("Open a file", lambda: self.show_load_menu(), None)
-        self.menu.addItem("", lambda: None, None)
-        self.menu.addItem("Wi-Fi: " + self.get_ssid(), lambda: self.show_networks_menu(), None)
-        self.menu.addItem("Keyboard: " + self.get_keyboard_label(), lambda: None, None)
-        self.menu.addItem("Power off", self.power_down, None)
+        home = self.home_menu
+        self.home_status = (self.get_ssid(), self.get_keyboard_label())
+        home.menu_items.clear()
+        home.addItem("Write", lambda: self.hide_menu(), None)
+        home.addItem("New document", lambda: self.new_file(), None)
+        home.addItem("Save as...", lambda: self.menu.save_as(), lambda: self.save_as_file(self.menu.input_content))
+        home.addItem("Open a file", lambda: self.show_load_menu(), None)
+        home.addItem("", lambda: None, None)
+        home.addItem("Wi-Fi: " + self.home_status[0], lambda: self.show_networks_menu(), None)
+        home.addItem("Keyboard: " + self.home_status[1], lambda: None, None)
+        home.addItem("Power off", self.power_down, None)
+
+    def refresh_home_status(self):
+        # Wi-Fi and the keyboard often connect after the menu is drawn (at
+        # boot, or when a Bluetooth keyboard wakes up). Redraw the home menu
+        # when either changes; only while it's idle on screen.
+        now = time.time()
+        if (not self.menu_mode or self.menu is not self.home_menu or self.menu.inputMode
+                or now - self.last_status_check < 5 or now - self.last_key_time < 2):
+            return
+        self.last_status_check = now
+        if (self.get_ssid(), self.get_keyboard_label()) != self.home_status:
+            selected = self.menu.selected_item
+            self.populate_main_menu()
+            self.menu.selected_item = selected
+            self.menu.display()
 
     def populate_load_menu(self):
         self.load_menu.menu_items.clear()
@@ -404,6 +451,7 @@ class ZeroWriter:
             self.menu.consolemsg("Error: Connection Timeout.")
             return False
 
+    @with_display_lock
     def consolemsg(self, text):
         self.console_message = text
         self.needs_display_update=True
@@ -439,6 +487,7 @@ class ZeroWriter:
         self.consolemsg("[New]")
         self.hide_menu()
 
+    @with_display_lock
     def power_down(self):
         # Save the working text (including the unfinished line) before anything else
         lines = self.previous_lines + ([self.input_content] if self.input_content else [])
@@ -487,6 +536,7 @@ class ZeroWriter:
         self.menu.selected_item = 0   # always open with "Write" selected
         self.menu.display()
 
+    @with_display_lock
     def display_qr_code(self):
         self.menu_mode = True        
         try:
@@ -524,6 +574,7 @@ class ZeroWriter:
         except Exception as e:
             self.menu.consolemsg(e)
 
+    @with_display_lock
     def update_display(self):
         self.display_updating = True
         self.display_draw.rectangle((0, 0, 400, 300), fill=255)
@@ -553,6 +604,7 @@ class ZeroWriter:
         self.display_updating = False
         self.needs_display_update = False
 
+    @with_display_lock
     def update_input_area(self):
         #if not self.menu_mode:
         if not self.updating_input_area and self.scrollindex==1:
@@ -646,6 +698,7 @@ class ZeroWriter:
 
 
     def handle_key_press(self, e):
+        self.last_key_time = time.time()
         if e.name == 'ctrl': #if control is pressed
             self.control_active = True
         if e.name == 'shift': #if shift is pressed
@@ -835,6 +888,8 @@ class ZeroWriter:
         elif (time.time()-self.typing_last_time)<(.6):
             if not self.updating_input_area and not self.menu_mode and self.scrollindex==1:
                 self.update_input_area()
+
+        self.refresh_home_status()
 
     def run(self):
         self.load_file_into_previous_lines("cache.txt")

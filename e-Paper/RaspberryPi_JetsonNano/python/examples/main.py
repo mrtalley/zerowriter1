@@ -14,7 +14,14 @@
 # currently ONLY supports waveshare 4in2
 #
 
+import sys
 import time
+
+# Under systemd, stdout is a pipe and Python buffers it, so print() never
+# reached the journal. Flush each line so `journalctl -u zerowriter` shows it.
+sys.stdout.reconfigure(line_buffering=True)
+sys.stderr.reconfigure(line_buffering=True)
+
 import keyinput as keyboard   # evdev-based: picks up Bluetooth keyboards that connect later
 import keymaps
 from PIL import Image, ImageDraw, ImageFont
