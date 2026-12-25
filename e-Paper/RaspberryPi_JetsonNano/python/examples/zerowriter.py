@@ -2,7 +2,6 @@ import time
 import keymaps
 import qrcode
 import socket
-import keyboard
 import shutil
 import signal
 import os
@@ -15,10 +14,11 @@ delay = .100 #standard delay v2.2, 2.1 can use 0
 font24 = ImageFont.truetype('Courier Prime.ttf', 18)
 
 class Menu:
-    def __init__(self, display_draw, epd, display_image):
+    def __init__(self, display_draw, epd, display_image, title=None):
         self.display_draw = display_draw
         self.epd = epd
         self.display_image = display_image
+        self.title = title
         self.menu_items = []
         self.selected_item = 0
         self.inputMode = False
@@ -31,17 +31,21 @@ class Menu:
     def addItem(self, text, action, callback):
         self.menu_items.append({'text': text, 'action': action, 'callback': callback})
 
+    def _step(self, direction):
+        # Move the selection, skipping blank spacer rows
+        count = len(self.menu_items)
+        for _ in range(count):
+            self.selected_item = (self.selected_item + direction) % count
+            if self.menu_items[self.selected_item]['text'] != "":
+                break
+
     def up(self):
-        self.selected_item -= 1
-        if self.selected_item < 0:
-            self.selected_item = len(self.menu_items) - 1
+        self._step(-1)
         self.display()
         time.sleep(delay)
-    
+
     def down(self):
-        self.selected_item += 1
-        if self.selected_item > len(self.menu_items) - 1:
-            self.selected_item = 0
+        self._step(1)
         self.display()
         time.sleep(delay)
 
@@ -52,9 +56,18 @@ class Menu:
 
         self.display_draw.rectangle((0, 0, 400, 300), fill=255)
         y_position = 10
-        
-        start_index = max(0, self.selected_item - 5)  # Start index for display
-        end_index = min(len(self.menu_items), start_index + 10)  # End index for display
+        visible_rows = 10
+
+        if self.title:
+            self.display_draw.text((10, 8), self.title, font=font24, fill=0)
+            self.display_draw.line((10, 34, 390, 34), fill=0)
+            y_position = 44
+            visible_rows = 8
+
+        # Keep the selection in view, scrolling once it passes the middle row
+        start_index = max(0, min(self.selected_item - visible_rows // 2,
+                                 len(self.menu_items) - visible_rows))
+        end_index = min(len(self.menu_items), start_index + visible_rows)
         
         # Iterate over the range of menu items to display
         for index in range(start_index, end_index):
@@ -163,18 +176,19 @@ class ZeroWriter:
         #signal.signal(signal.SIGINT, signal.SIG_IGN)
         #signal.signal(signal.SIGTSTP, signal.SIG_IGN)
 
-        self.start_server()
+        # The file server shares data/ with anyone on the network, so it no
+        # longer starts automatically. start_server() is kept for an opt-in later.
 
         self.keyboard.on_press(self.handle_key_press, suppress=True) #handles modifiers and shortcuts
         self.keyboard.on_release(self.handle_key_up, suppress=True)
 
-        self.menu = Menu(self.display_draw, self.epd, self.display_image)
+        self.menu = Menu(self.display_draw, self.epd, self.display_image, title="ZeroWriter")
         self.populate_main_menu()
 
-        self.load_menu = Menu(self.display_draw, self.epd, self.display_image)
+        self.load_menu = Menu(self.display_draw, self.epd, self.display_image, title="Open a file")
         self.populate_load_menu()
 
-        self.networks_menu = Menu(self.display_draw, self.epd, self.display_image)
+        self.networks_menu = Menu(self.display_draw, self.epd, self.display_image, title="Wi-Fi")
         self.populate_networks_menu()
 
         self.gmail_menu = Menu(self.display_draw, self.epd, self.display_image)
@@ -188,13 +202,25 @@ class ZeroWriter:
 
 
     def get_ssid(self):
+        # Name of the connected Wi-Fi network, or "Not connected"
         try:
-            raw_wifi = subprocess.check_output(['iwgetid', '-r'])
-            data_strings = raw_wifi.decode('utf-8').split()
-            return data_strings
+            out = subprocess.run(['nmcli', '-t', '-f', 'ACTIVE,SSID', 'dev', 'wifi'],
+                                 capture_output=True, text=True, timeout=5).stdout
+            for line in out.splitlines():
+                active, _, ssid = line.partition(':')
+                if active == 'yes' and ssid:
+                    return ssid.replace('\\:', ':')
         except Exception as e:
-            return(e)
-            print("error getting current SSID")
+            print("error getting current SSID:", e)
+        return "Not connected"
+
+    def get_keyboard_label(self):
+        # Name of the connected keyboard, or "None"
+        connected = getattr(self.keyboard, 'connected_keyboards', None)
+        if connected is None:
+            return "Unknown"
+        names = connected()
+        return names[0] if names else "None"
 
     def start_server(self):
         try:
@@ -229,18 +255,18 @@ class ZeroWriter:
         self.menu.display()
 
     def populate_main_menu(self):
+        # Home menu: shown at boot and whenever Esc is pressed while writing.
+        # Gmail, QR code and the file server are left out until they're
+        # reworked (email is planned as "Email this" in the file menu).
         self.menu.menu_items.clear()
-        self.menu.addItem("Save As", lambda: self.menu.save_as(), lambda: self.save_as_file(self.menu.input_content))
-        self.menu.addItem("New", lambda: self.new_file(), None)
-        self.menu.addItem("Load", lambda: self.show_load_menu(), None)
-        self.menu.addItem("", lambda: print(""), None)
-        self.menu.addItem("Gmail Yourself", lambda: self.gmail_send(), None)
-        self.menu.addItem("QR Code", lambda: self.display_qr_code(), None)
-        self.menu.addItem("Wifi: " + str(self.get_ssid()), lambda: self.show_networks_menu(), None)
-        self.menu.addItem("Gmail Config", lambda: self.show_gmail_menu(), None)
-        self.menu.addItem("Files: " + str(self.server_address), lambda: None, None)
-        self.menu.addItem("", lambda: print(""), None)
-        self.menu.addItem("Power Off", self.power_down, None)
+        self.menu.addItem("Write", lambda: self.hide_menu(), None)
+        self.menu.addItem("New document", lambda: self.new_file(), None)
+        self.menu.addItem("Save as...", lambda: self.menu.save_as(), lambda: self.save_as_file(self.menu.input_content))
+        self.menu.addItem("Open a file", lambda: self.show_load_menu(), None)
+        self.menu.addItem("", lambda: None, None)
+        self.menu.addItem("Wi-Fi: " + self.get_ssid(), lambda: self.show_networks_menu(), None)
+        self.menu.addItem("Keyboard: " + self.get_keyboard_label(), lambda: None, None)
+        self.menu.addItem("Power off", self.power_down, None)
 
     def populate_load_menu(self):
         self.load_menu.menu_items.clear()
@@ -414,16 +440,21 @@ class ZeroWriter:
         self.hide_menu()
 
     def power_down(self):
-        self.epd.Clear
-        self.display_draw.rectangle((0, 0, 400, 300), fill=255)  # Clear display
-        self.display_draw.text((55, 150), "ZeroWriter Powering Off", font=font24, fill=0)
-        partial_buffer = self.epd.getbuffer(self.display_image)
-        self.epd.display_Partial(partial_buffer)
-        time.sleep(1)
+        # Save the working text (including the unfinished line) before anything else
+        lines = self.previous_lines + ([self.input_content] if self.input_content else [])
+        self.save_previous_lines(self.cache_file_path, lines)
+
+        # Leave a message on screen: e-paper keeps showing it with the power off
+        self.display_draw.rectangle((0, 0, 400, 300), fill=255)
+        for y, text in ((115, "ZeroWriter is off"), (155, "To turn it on, unplug it"), (180, "and plug it back in")):
+            x = (400 - self.display_draw.textlength(text, font=font24)) // 2
+            self.display_draw.text((x, y), text, font=font24, fill=0)
         self.epd.init()
-        self.epd.Clear()
-        time.sleep(3)
-        subprocess.run(['sudo', 'poweroff', '-f'])
+        self.epd.display(self.epd.getbuffer(self.display_image))
+        self.epd.sleep()
+
+        # Clean shutdown (poweroff -f skipped flushing files to the SD card)
+        subprocess.run(['systemctl', 'poweroff'])
 
     def save_previous_lines(self, file_path, lines):
       try:
@@ -447,11 +478,13 @@ class ZeroWriter:
         self.needs_display_update = True
 
     def show_menu(self):
-        self.populate_main_menu()
-        self.menu_mode = True
+        # Switch back to the home menu first, so populating it can't
+        # overwrite a submenu that was left open
         if self.parent_menu != None:
             self.menu = self.parent_menu
-        self.selected_item = 0
+        self.populate_main_menu()
+        self.menu_mode = True
+        self.menu.selected_item = 0   # always open with "Write" selected
         self.menu.display()
 
     def display_qr_code(self):
@@ -805,6 +838,11 @@ class ZeroWriter:
 
     def run(self):
         self.load_file_into_previous_lines("cache.txt")
+        # Start on the home menu rather than straight in the editor. Loading
+        # asks for an editor redraw; drop it so it doesn't paint over the menu.
+        self.needs_display_update = False
+        self.console_message = ""
+        self.show_menu()
         while True:
             self.loop()
             # This small sleep prevents zerowriter from consuming 100% cpu
