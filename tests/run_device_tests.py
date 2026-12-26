@@ -213,7 +213,7 @@ def test_help_and_continue_row():
     d.ctrl('h')
     check(d.zw.reader is not None and d.zw.reader['title'] == 'Keys while writing' and d.zw.menu_mode,
           "Ctrl+H while writing shows the keys")
-    check(any(l.startswith('Ctrl+S') for l in d.zw.reader['lines'])
+    check(any(l.startswith('Ctrl+s') for l in d.zw.reader['lines'])
           and '           earlier pages' in d.zw.reader['lines'], "the key list keeps its columns")
     d.key('esc')
     check(d.zw.reader is None and not d.zw.menu_mode and d.zw.input_content == 'abc',

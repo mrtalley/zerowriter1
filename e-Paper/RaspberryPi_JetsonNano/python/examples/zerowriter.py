@@ -16,7 +16,7 @@ from PIL import Image, ImageDraw, ImageFont
 delay = .100 #standard delay v2.2, 2.1 can use 0
 font24 = ImageFont.truetype('Courier Prime.ttf', 18)
 code_font = ImageFont.truetype('Courier Prime.ttf', 44)   # pairing codes
-hint_font = ImageFont.truetype('Courier Prime.ttf', 14)   # "Ctrl+H for help" while writing
+hint_font = ImageFont.truetype('Courier Prime.ttf', 14)   # "Ctrl+h for help" while writing
 
 # With no keyboard connected this long after start-up, show the
 # "Connect a keyboard" screen. Gives a trusted keyboard that's already awake
@@ -245,7 +245,7 @@ class ZeroWriter:
         self.previous_lines = []
         self.needs_display_update = False
         self.chars_per_line = 32
-        self.lines_on_screen = 11     # the top row shows "Ctrl+H for help"
+        self.lines_on_screen = 11     # the top row shows "Ctrl+h for help"
         self.font_size = 18
         self.line_spacing = 22
         self.scrollindex = 1
@@ -767,15 +767,15 @@ class ZeroWriter:
     # ---- Help ----
 
     WRITING_KEYS = [
-        "Ctrl+S     Save",
-        "Ctrl+N     New document",
+        "Ctrl+s     Save",
+        "Ctrl+n     New document",
         "Esc        Menu",
         "Up, Down   Look back through",
         "           earlier pages",
         "Enter      Back to the end",
         "Ctrl+Bksp  Delete a word",
-        "Ctrl+R     Refresh the screen",
-        "Ctrl+H     This help",
+        "Ctrl+r     Refresh the screen",
+        "Ctrl+h     This help",
         "",
         "Press Esc to go back.",
     ]
@@ -787,10 +787,10 @@ class ZeroWriter:
                 "Each line is kept automatically when you press Enter, so nothing is "
                 "lost if the power goes out.",
                 "",
-                "To keep a document by name, press Ctrl+S. The first time, you'll be "
-                "asked to name it. After that, Ctrl+S saves it again.",
+                "To keep a document by name, press Ctrl+s. The first time, you'll be "
+                "asked to name it. After that, Ctrl+s saves it again.",
                 "",
-                "New document (Ctrl+N) starts a blank page. If the one you're writing "
+                "New document (Ctrl+n) starts a blank page. If the one you're writing "
                 "has no name yet, you'll be asked to name it first.",
                 "",
                 "Save as... saves the document under a new name.",
@@ -919,7 +919,7 @@ class ZeroWriter:
             m.addItem(name[:-4], lambda n=name: self.show_document(n), None, detail=detail, data=name)
         if not docs:
             m.addItem("", None, None)
-            m.addInfo("No saved documents yet. While writing, press Ctrl+S to save one.")
+            m.addInfo("No saved documents yet. While writing, press Ctrl+s to save one.")
         archived = self.list_documents(ARCHIVE_DIR)
         if archived:
             m.addItem("", None, None)
@@ -1604,7 +1604,7 @@ class ZeroWriter:
           y_position -= self.line_spacing
 
         # The only hint on the writing screen
-        hint = "Ctrl+H for help"
+        hint = "Ctrl+h for help"
         self.display_draw.text((390 - self.display_draw.textlength(hint, font=hint_font), 3),
                                hint, font=hint_font, fill=0)
 
