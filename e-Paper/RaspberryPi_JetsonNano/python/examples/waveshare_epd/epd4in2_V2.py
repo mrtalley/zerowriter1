@@ -275,6 +275,15 @@ class EPD:
         self.TurnOnDisplay_Fast()
 
     def display_Partial(self, Image):
+        # TurnOnDisplay_Partial doesn't wait for the refresh to finish (that
+        # keeps typing fast), so a frame sent while the previous one is still
+        # being drawn was silently dropped. Wait here instead: before starting
+        # a refresh rather than after. Capped so a panel that never reports
+        # idle can't hang the program.
+        deadline = time.time() + 3
+        while epdconfig.digital_read(self.busy_pin) == 1 and time.time() < deadline:
+            epdconfig.delay_ms(5)
+
         self.send_command(0x3C)  # BorderWaveform
         self.send_data(0x80) # blank border?
 
