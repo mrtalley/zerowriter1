@@ -34,7 +34,10 @@ def wrap_text(draw, text, font, width):
             line = candidate
     return lines + [line]
 
-DATA_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'data')
+# Where documents live. ZEROWRITER_DATA_DIR overrides it (the tests use a
+# temporary folder so they never touch real writing).
+DATA_DIR = (os.environ.get('ZEROWRITER_DATA_DIR')
+            or os.path.join(os.path.dirname(os.path.abspath(__file__)), 'data'))
 CURRENT_MARKER = os.path.join(DATA_DIR, '.current')   # name of the open document
 
 def clean_filename(raw):
@@ -220,7 +223,7 @@ class ZeroWriter:
         self.manual_network=""
         self.parent_menu = None # used to store the menu that was open before the load menu was opened
         self.server_address = "not active"
-        self.cache_file_path = os.path.join(os.path.dirname(__file__), 'data', 'cache.txt')
+        self.cache_file_path = os.path.join(DATA_DIR, 'cache.txt')
         self.doReset = False
         self.home_menu = None         # the top-level menu (set in initialize)
         self.home_status = None       # (wifi, keyboard) shown on it
@@ -546,7 +549,7 @@ class ZeroWriter:
 
     def populate_load_menu(self):
         self.load_menu.menu_items.clear()
-        data_folder_path = os.path.join(os.path.dirname(__file__), 'data')
+        data_folder_path = DATA_DIR
         try:
             files = [f for f in os.listdir(data_folder_path) if os.path.isfile(os.path.join(data_folder_path, f)) and f.endswith('.txt')]
             files.sort(key=lambda x: os.path.getmtime(os.path.join(data_folder_path, x)), reverse=True)
@@ -694,7 +697,7 @@ class ZeroWriter:
         self.needs_display_update=True
 
     def load_file_into_previous_lines(self, filename):
-        file_path = os.path.join(os.path.dirname(__file__), 'data', filename)
+        file_path = os.path.join(DATA_DIR, filename)
         try:
             with open(file_path, 'r') as file:
                 lines = file.readlines()
@@ -961,7 +964,7 @@ class ZeroWriter:
             # Convert QR code image to match the display's image mode
             qr_img_converted = qr_img.convert('1')
             # Save QR code to the filesystem
-            qr_img_save_path = os.path.join(os.path.dirname(__file__), 'data', 'qr_code.png')
+            qr_img_save_path = os.path.join(DATA_DIR, 'qr_code.png')
             qr_img.save(qr_img_save_path)
             print(f"QR code saved to {qr_img_save_path}")
 
