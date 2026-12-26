@@ -175,23 +175,70 @@ def check(condition, description):
     print(('PASS ' if condition else 'FAIL ') + description)
 
 
+
+def test_help_and_continue_row():
+    fresh()
+    d = Device()
+    check(d.rows()[-2:] == ['Help', 'Power off'], "Help is at the bottom of the menu, above Power off")
+    d.key('esc')
+    d.type('some words')
+    d.key('esc')
+    check(d.selected() == 'Continue editing (unsaved)', "first row: Continue editing (unsaved) with text but no name")
+    d.key('enter')
+    d.ctrl('s')
+    d.type('My Story')
+    d.key('enter')
+    d.key('esc')
+    check(d.selected() == 'Continue editing My Story', "first row names the document once it's saved")
+    write_doc('A very long document name here.txt', 'x')
+    d.zw.open_document('A very long document name here.txt')
+    d.zw.show_menu()
+    check(d.selected().startswith('Continue editing A very long'), "long names are shortened on screen, not in the row")
+
+    d.choose('Help')
+    check(d.menu.title == 'Help' and d.selected() == 'Keys while writing'
+          and 'Files' in d.rows() and 'Turning it off' in d.rows(), "Help lists topics")
+    d.key('down')
+    d.key('enter')
+    check(d.zw.reader is not None and d.zw.reader['title'] == 'Writing and saving', "a topic opens as pages")
+    d.key('esc')
+    check(d.zw.reader is None and d.menu.title == 'Help' and d.selected() == 'Writing and saving',
+          "Esc goes back to Help, on the same topic")
+    d.choose('<- Back')
+    check(d.menu is d.zw.home_menu, "Back returns to the home menu")
+
+    d.zw.menu.selected_item = 0
+    d.key('enter')                                   # back to writing
+    d.type('abc')
+    d.ctrl('h')
+    check(d.zw.reader is not None and d.zw.reader['title'] == 'Keys while writing' and d.zw.menu_mode,
+          "Ctrl+H while writing shows the keys")
+    check(any(l.startswith('Ctrl+S') for l in d.zw.reader['lines'])
+          and '           earlier pages' in d.zw.reader['lines'], "the key list keeps its columns")
+    d.key('esc')
+    check(d.zw.reader is None and not d.zw.menu_mode and d.zw.input_content == 'abc',
+          "Esc returns to the page, with the typing intact")
+    check(d.zw.input_content == 'abc' and 'h' not in d.zw.input_content, "Ctrl+H doesn't type an h")
+
+
+
 def test_home_menu():
     fresh()
     d = Device()
     rows = d.rows()
-    for expected in ('Write', 'New document', 'Save as...', 'Wi-Fi: TestNet',
-                     'Keyboard: Test Keyboard', 'Power off'):
+    for expected in ('Start writing', 'New document', 'Save as...', 'Wi-Fi: TestNet',
+                     'Keyboard: Test Keyboard', 'Help', 'Power off'):
         check(expected in rows, "home menu has %r" % expected)
-    check(d.zw.menu_mode and d.selected() == 'Write', "starts on the home menu with Write selected")
+    check(d.zw.menu_mode and d.selected() == 'Start writing', "starts on the home menu with Start writing selected")
     for _ in range(4):
         d.key('down')
     check(d.selected() == 'Wi-Fi: TestNet', "arrow keys skip the blank row")
     d.zw.menu.selected_item = 0
     d.key('enter')
-    check(not d.zw.menu_mode, "Write opens the editor")
+    check(not d.zw.menu_mode, "Start writing opens the editor")
     d.key('esc')
-    check(d.zw.menu_mode and d.zw.menu is d.zw.home_menu and d.selected() == 'Write',
-          "Esc returns to the home menu with Write selected")
+    check(d.zw.menu_mode and d.zw.menu is d.zw.home_menu and d.selected() == 'Start writing',
+          "Esc returns to the home menu with the first row selected")
     d.kb.names = ['Other Keyboard']
     d.zw.last_status_check = 0
     d.zw.last_key_time = 0
@@ -628,8 +675,8 @@ def test_google_drive_menu_and_sign_in():
     g = FakeGoogle()
     d = Device(google=g)
     rows = d.rows()
-    check('Google Drive' in rows and rows.index('Google Drive') == rows.index('Power off') - 1,
-          "home menu has Google Drive above Power off")
+    check('Google Drive' in rows and rows.index('Google Drive') == rows.index('Help') - 1,
+          "home menu has Google Drive above Help and Power off")
     check([i['detail'] for i in d.menu.menu_items if i['text'] == 'Google Drive'] == ['Off'],
           "the row says Off before connecting")
     d.choose('Google Drive')

@@ -16,6 +16,7 @@ from PIL import Image, ImageDraw, ImageFont
 delay = .100 #standard delay v2.2, 2.1 can use 0
 font24 = ImageFont.truetype('Courier Prime.ttf', 18)
 code_font = ImageFont.truetype('Courier Prime.ttf', 44)   # pairing codes
+hint_font = ImageFont.truetype('Courier Prime.ttf', 14)   # "Ctrl+H for help" while writing
 
 # With no keyboard connected this long after start-up, show the
 # "Connect a keyboard" screen. Gives a trusted keyboard that's already awake
@@ -24,6 +25,8 @@ KEYBOARD_GRACE_SECONDS = 8
 
 def wrap_text(draw, text, font, width):
     # Split text into lines that fit in width pixels, breaking at spaces
+    if draw.textlength(text, font=font) <= width:
+        return [text]
     lines, line = [], ""
     for word in text.split(" "):
         candidate = (line + " " + word) if line else word
@@ -242,7 +245,7 @@ class ZeroWriter:
         self.previous_lines = []
         self.needs_display_update = False
         self.chars_per_line = 32
-        self.lines_on_screen = 12
+        self.lines_on_screen = 11     # the top row shows "Ctrl+H for help"
         self.font_size = 18
         self.line_spacing = 22
         self.scrollindex = 1
@@ -310,6 +313,7 @@ class ZeroWriter:
         self.networks_menu = Menu(self.display_draw, self.epd, self.display_image, title="Wi-Fi")
         self.keyboards_menu = Menu(self.display_draw, self.epd, self.display_image, title="Keyboards")
         self.drive_menu = Menu(self.display_draw, self.epd, self.display_image, title="Google Drive")
+        self.help_menu = Menu(self.display_draw, self.epd, self.display_image, title="Help")
         self.populate_networks_menu()
 
         self.gmail_menu = Menu(self.display_draw, self.epd, self.display_image)
@@ -383,7 +387,13 @@ class ZeroWriter:
         home = self.home_menu
         self.home_status = self.current_home_status()
         home.menu_items.clear()
-        home.addItem("Write", lambda: self.hide_menu(), None)
+        if self.current_file:
+            write = "Continue editing " + os.path.basename(self.current_file)[:-4]
+        elif self.has_content():
+            write = "Continue editing (unsaved)"
+        else:
+            write = "Start writing"
+        home.addItem(write, lambda: self.hide_menu(), None)
         home.addItem("New document", lambda: self.new_file(), None)
         home.addItem("Save as...", lambda: self.save_as(), None)
         home.addItem("Files", lambda: self.show_files(), None)
@@ -392,6 +402,7 @@ class ZeroWriter:
         home.addItem("Keyboard: " + self.home_status[1], lambda: self.show_keyboards_menu(), None)
         if self.drive:
             home.addItem("Google Drive", lambda: self.show_drive(), None, detail=self.home_status[2])
+        home.addItem("Help", lambda: self.show_help(), None)
         home.addItem("Power off", self.power_down, None)
 
     def current_home_status(self):
@@ -753,6 +764,106 @@ class ZeroWriter:
 
         self.epd.display_Partial(self.epd.getbuffer(self.display_image))
 
+    # ---- Help ----
+
+    WRITING_KEYS = [
+        "Ctrl+S     Save",
+        "Ctrl+N     New document",
+        "Esc        Menu",
+        "Up, Down   Look back through",
+        "           earlier pages",
+        "Enter      Back to the end",
+        "Ctrl+Bksp  Delete a word",
+        "Ctrl+R     Refresh the screen",
+        "Ctrl+H     This help",
+        "",
+        "Press Esc to go back.",
+    ]
+
+    def help_topics(self):
+        topics = [
+            ("Keys while writing", self.WRITING_KEYS),
+            ("Writing and saving", [
+                "Each line is kept automatically when you press Enter, so nothing is "
+                "lost if the power goes out.",
+                "",
+                "To keep a document by name, press Ctrl+S. The first time, you'll be "
+                "asked to name it. After that, Ctrl+S saves it again.",
+                "",
+                "New document (Ctrl+N) starts a blank page. If the one you're writing "
+                "has no name yet, you'll be asked to name it first.",
+                "",
+                "Save as... saves the document under a new name.",
+            ]),
+            ("Files", [
+                "Files lists your documents, newest first. Pick one to open it, read "
+                "it without editing, rename it, or archive it.",
+                "",
+                "Archiving doesn't delete anything. Archived documents are under "
+                "Archive at the bottom of Files; pick one and choose Restore to bring "
+                "it back.",
+            ]),
+        ]
+        if self.drive:
+            topics.append(("Google Drive", [
+                "Google Drive keeps a copy of your documents in a ZeroWriter folder in "
+                "your Google Drive, as Google Docs. Change them there and the changes "
+                "come back here.",
+                "",
+                "To connect, pick Google Drive in the menu, then Connect, and follow "
+                "the steps on the screen.",
+                "",
+                "It syncs a few seconds after you save, and every 10 minutes. If a "
+                "document was changed in both places, both versions are kept: the one "
+                "from Drive is named \"(from Drive)\".",
+                "",
+                "Documents started in Google Drive don't come to this device. Start "
+                "new documents here.",
+            ]))
+        topics += [
+            ("Keyboards", [
+                "The keyboard connects by Bluetooth. If it's asleep, press any key "
+                "to wake it up.",
+                "",
+                "To add a keyboard, pick Keyboard in the menu, then Pair a new "
+                "keyboard, and put the keyboard in pairing mode. To remove one, pick "
+                "it and choose Forget.",
+            ]),
+            ("Wi-Fi", [
+                "Wi-Fi is only needed for Google Drive. Pick Wi-Fi in the menu to see "
+                "the networks nearby and connect to one.",
+            ]),
+            ("Turning it off", [
+                "Pick Power off in the menu before unplugging. It saves your work first.",
+                "",
+                "When the screen says ZeroWriter is off, it's safe to unplug. To turn "
+                "it on, plug it back in.",
+            ]),
+        ]
+        return topics
+
+    def show_help(self, selected=1):
+        self.parent_menu = self.home_menu
+        m = self.help_menu
+        m.menu_items.clear()
+        m.addItem("<- Back", self.hide_child_menu, None)
+        for i, (title, lines) in enumerate(self.help_topics()):
+            m.addItem(title, lambda t=title, l=lines, i=i: self.show_text(
+                t, l, back=lambda: self.show_help(selected=i + 1)), None)
+        m.selected_item = selected
+        self.menu = m
+        self.menu_mode = True
+        m.display()
+
+    def show_writing_help(self):
+        # Ctrl+H while writing: the keys, then back to the page
+        self.menu_mode = True              # keep the editor from drawing over it
+        self.show_text("Keys while writing", self.WRITING_KEYS, back=self.close_writing_help)
+
+    def close_writing_help(self):
+        self.menu_mode = False
+        self.needs_display_update = True
+
     # ---- Files ----
     #
     # Documents are plain .txt files in DATA_DIR; archived ones are in
@@ -982,12 +1093,16 @@ class ZeroWriter:
             self.menu.consolemsg("Can't read this document.")
             back()
             return
+        self.show_text(os.path.basename(path)[:-4], raw_lines, back)
+
+    def show_text(self, title, raw_lines, back):
+        # Read view of any text (a document, or a Help page)
         lines = []
         for raw in raw_lines:
             lines.extend(wrap_text(self.display_draw, raw, font24, 380))
         while lines and not lines[-1].strip():
             lines.pop()
-        self.reader = {'title': os.path.basename(path)[:-4], 'lines': lines, 'page': 0, 'back': back}
+        self.reader = {'title': title, 'lines': lines, 'page': 0, 'back': back}
         self.draw_reader()
 
     def reader_pages(self):
@@ -1488,6 +1603,11 @@ class ZeroWriter:
           self.display_draw.text((10, y_position), line[:self.chars_per_line], font=font24, fill=0)
           y_position -= self.line_spacing
 
+        # The only hint on the writing screen
+        hint = "Ctrl+H for help"
+        self.display_draw.text((390 - self.display_draw.textlength(hint, font=hint_font), 3),
+                               hint, font=hint_font, fill=0)
+
         #Display Console Message
         if self.console_message != "":
             self.display_draw.rectangle((300, 270, 400, 300), fill=255)
@@ -1631,6 +1751,8 @@ class ZeroWriter:
                 self.menu.select()
             elif e.name == "q" and self.control_active:
                 self.exit()
+            elif e.name == "h" and self.control_active:
+                self.show_help()
             elif e.name == "esc":
                 self.hide_menu()
             elif (e.name == "backspace" and self.control_active
@@ -1666,6 +1788,9 @@ class ZeroWriter:
 
 
         #shortcuts:
+        if e.name == "h" and self.control_active: #ctrl+h help
+            self.show_writing_help()
+            return
         if e.name== "s" and self.control_active: #ctrl+s quicksave file
             self.save_file()
         if e.name== "n" and self.control_active: #ctrl+n new file
