@@ -34,6 +34,19 @@ def wrap_text(draw, text, font, width):
             line = candidate
     return lines + [line]
 
+DATA_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'data')
+CURRENT_MARKER = os.path.join(DATA_DIR, '.current')   # name of the open document
+
+def clean_filename(raw):
+    # Turn what was typed into a safe file name (without .txt), or "" if
+    # nothing usable is left. Keeps letters, digits, spaces and - _ ( ) , . '
+    name = raw.strip()
+    if name.lower().endswith('.txt'):
+        name = name[:-4]
+    name = re.sub(r"[^A-Za-z0-9 _\-().,']", "", name)
+    name = re.sub(r"\s+", " ", name).strip(" .")
+    return name[:40]
+
 # Key handlers run on the keyboard thread and redraw the screen directly,
 # while the main loop redraws too. Only one may draw and send to the panel
 # at a time, or the image and the SPI transfer get interleaved.
@@ -210,6 +223,9 @@ class ZeroWriter:
         self.pair_dirty = False       # pair_status changed; redraw the screen
         self.had_keyboard = False     # a keyboard has connected since start-up
         self.started_at = time.time()
+        self.current_file = None      # path of the open document; None until it's named
+        self.prompt = None            # one-line question at the bottom of the editor
+        self.prompt_dirty = False
 
     def initialize(self):
         self.epd.init()
@@ -317,7 +333,7 @@ class ZeroWriter:
         home.menu_items.clear()
         home.addItem("Write", lambda: self.hide_menu(), None)
         home.addItem("New document", lambda: self.new_file(), None)
-        home.addItem("Save as...", lambda: self.menu.save_as(), lambda: self.save_as_file(self.menu.input_content))
+        home.addItem("Save as...", lambda: self.save_as(), None)
         home.addItem("Open a file", lambda: self.show_load_menu(), None)
         home.addItem("", lambda: None, None)
         home.addItem("Wi-Fi: " + self.home_status[0], lambda: self.show_networks_menu(), None)
@@ -426,11 +442,11 @@ class ZeroWriter:
             files.sort(key=lambda x: os.path.getmtime(os.path.join(data_folder_path, x)), reverse=True)
 
             self.load_menu.addItem("<- Back | Del: ctrl+bkspc", self.hide_child_menu, None)
-            self.load_menu.addItem("cache.txt autosave file", lambda f="cache.txt": self.load_file_into_previous_lines("cache.txt"), None)
-
+            # No "cache.txt" entry: the autosave always holds what's open now,
+            # so opening it would change nothing.
             for filename in files:
                 if filename != "cache.txt":
-                    self.load_menu.addItem(filename, lambda f=filename: self.load_file_into_previous_lines(f), None)
+                    self.load_menu.addItem(filename, lambda f=filename: self.open_file(f), None)
         except Exception as e:
             self.load_menu.addItem("Error: "+{e}, self.hide_child_menu, None)
             print(f"Failed to list files in {data_folder_path}: {e}")
@@ -438,10 +454,18 @@ class ZeroWriter:
     def move_to_archive(self):
         selected_item = self.load_menu.menu_items[self.load_menu.selected_item]['text']
         try:
-            if selected_item not in ["<- Back | Del: ctrl+bkspc", "cache.txt autosave file"]:  # Ensure it's not a special menu item
-                selected_file = os.path.join(os.path.dirname(__file__), 'data', selected_item)
+            if selected_item != "<- Back | Del: ctrl+bkspc":  # Ensure it's not a special menu item
+                selected_file = os.path.join(DATA_DIR, selected_item)
                 print(selected_file)
-                shutil.move(selected_file, os.path.join(os.path.dirname(__file__), 'data/archive'))
+                # Without the folder, shutil.move renamed the file to "archive"
+                archive_dir = os.path.join(DATA_DIR, 'archive')
+                os.makedirs(archive_dir, exist_ok=True)
+                target = os.path.join(archive_dir, selected_item)
+                if os.path.exists(target):        # don't replace an older archived copy
+                    target = target[:-4] + time.strftime(" %Y%m%d-%H%M%S") + ".txt"
+                shutil.move(selected_file, target)
+                if self.current_file == selected_file:
+                    self.set_current_file(None)   # its text stays open, unnamed
                 print(f"Moved {selected_item} to Archive folder.")
                 self.menu.consolemsg(f"Deleted {selected_item}.")
                 self.populate_load_menu()
@@ -583,18 +607,186 @@ class ZeroWriter:
             print(f"Error getting available WiFi networks: {e}")
             return []
 
+    # ---- Documents: naming, saving, opening ----
+    #
+    # The open document is always mirrored in data/cache.txt (written on
+    # Enter and whenever a document is saved, opened or started), and
+    # data/.current holds its file name once it has one. Together they bring
+    # back the same document, still named, after a restart.
+
+    def current_lines(self):
+        # The document as lines, including the line being typed
+        return self.previous_lines + ([self.input_content] if self.input_content else [])
+
+    def has_content(self):
+        return any(line.strip() for line in self.current_lines())
+
+    def set_current_file(self, path):
+        self.current_file = path
+        try:
+            if path:
+                with open(CURRENT_MARKER, 'w') as f:
+                    f.write(os.path.basename(path))
+            elif os.path.exists(CURRENT_MARKER):
+                os.remove(CURRENT_MARKER)
+        except OSError as e:
+            print("Couldn't record the open document:", e)
+
+    def restore_current_file(self):
+        # After a restart: reattach the name of the document in cache.txt
+        try:
+            with open(CURRENT_MARKER) as f:
+                path = os.path.join(DATA_DIR, os.path.basename(f.read().strip()))
+            if os.path.isfile(path):
+                self.current_file = path
+        except OSError:
+            pass
+
+    def write_document(self, path):
+        lines = self.current_lines()
+        self.save_previous_lines(path, lines)
+        self.save_previous_lines(self.cache_file_path, lines)
+
+    def save_file(self):
+        # Ctrl+S: save to the document's file; the first time, ask for a name
+        if self.current_file:
+            self.write_document(self.current_file)
+            self.consolemsg("[Saved]")
+        else:
+            self.ask_name()
+
+    def save_as(self):
+        # Menu "Save as...": save under a new name, which becomes the document's
+        self.hide_menu()
+        current = os.path.basename(self.current_file)[:-4] if self.current_file else ""
+        self.ask_name(label="Save as:", text=current)
+
+    def keep_then(self, action):
+        # Make sure the open document is saved before replacing it
+        if self.current_file:
+            self.write_document(self.current_file)
+            action()
+        elif self.has_content():
+            self.ask_name(then=action, label="Name this one first:")
+        else:
+            action()
+
     def new_file(self):
-        self.save_previous_lines(self.cache_file_path, self.previous_lines)
+        self.hide_menu()
+        self.keep_then(self.start_new_document)
+
+    def start_new_document(self):
         self.previous_lines.clear()
         self.input_content = ""
+        self.cursor_position = 0
+        self.scrollindex = 1
+        self.set_current_file(None)
+        self.save_previous_lines(self.cache_file_path, [])
         self.consolemsg("[New]")
+        self.needs_display_update = True
+
+    def open_file(self, filename):
         self.hide_menu()
+        self.keep_then(lambda: self.open_document(filename))
+
+    def open_document(self, filename):
+        path = os.path.join(DATA_DIR, filename)
+        self.load_file_into_previous_lines(filename)
+        self.scrollindex = 1
+        if os.path.isfile(path):
+            self.set_current_file(path)
+            self.save_previous_lines(self.cache_file_path, self.previous_lines)
+
+    def ask_name(self, then=None, label="Name it:", text=""):
+        # Ask for a file name, then save the document under it and run then()
+        def submit(raw):
+            name = clean_filename(raw)
+            if not name:
+                return                              # nothing usable typed yet
+            if name.lower() == "cache":             # reserved for the autosave
+                self.ask_name(then, "Pick another name:", raw)
+                return
+            path = os.path.join(DATA_DIR, name + ".txt")
+            if os.path.exists(path) and path != self.current_file:
+                self.open_prompt("Replace %s? y/n" % name[:18],
+                                 choices={'y': lambda: self.save_named(path, then),
+                                          'n': lambda: self.ask_name(then, label, raw)},
+                                 on_esc=lambda: self.ask_name(then, label, raw))
+            else:
+                self.save_named(path, then)
+        self.open_prompt(label, text, on_enter=submit, on_esc=self.close_prompt)
+
+    def save_named(self, path, then=None):
+        self.close_prompt()
+        self.set_current_file(path)
+        self.write_document(path)
+        self.consolemsg("[Saved]")
+        if then:
+            then()
+
+    # ---- One-line prompt at the bottom of the editor ----
+
+    def open_prompt(self, label, text="", on_enter=None, on_esc=None, choices=None):
+        # choices: {'y': fn, 'n': fn} for a single-key answer instead of text
+        self.prompt = {'label': label, 'text': text, 'on_enter': on_enter,
+                       'on_esc': on_esc or self.close_prompt, 'choices': choices}
+        self.prompt_dirty = True
+        self.needs_display_update = True    # redraw with the typing line moved above the prompt
+
+    def close_prompt(self):
+        self.prompt = None
+        self.prompt_dirty = False
+        self.needs_display_update = True            # redraw the line it covered
+
+    def handle_prompt_key(self, e):
+        p = self.prompt
+        name = e.name
+        if name == 'esc':
+            p['on_esc']()
+            return
+        if p['choices'] is not None:
+            choice = p['choices'].get(name.lower())
+            if choice:
+                choice()
+            return
+        if name == 'enter':
+            p['on_enter'](p['text'])
+            return
+        if name == 'backspace':
+            p['text'] = p['text'][:-1]
+        elif name == 'space':
+            p['text'] += ' '
+        elif len(name) == 1 and not self.control_active:
+            p['text'] += keymaps.shift_mapping.get(name, name) if self.shift_active else name
+        else:
+            return
+        self.prompt_dirty = True
+
+    @with_display_lock
+    def draw_prompt(self):
+        self.prompt_dirty = False
+        p = self.prompt
+        if p is None:
+            return
+        draw = self.display_draw
+        draw.rectangle((0, 266, 400, 300), fill=255)
+        draw.line((0, 266, 400, 266), fill=0)
+        label = p['label'] + " "
+        text = p['text'] + ("" if p['choices'] is not None else "|")
+        room = 390 - draw.textlength(label, font=font24)
+        while text and draw.textlength(text, font=font24) > room:
+            text = text[1:]                         # keep the end of a long name in view
+        draw.text((10, 272), label + text, font=font24, fill=0)
+        self.epd.display_Partial(self.epd.getbuffer(self.display_image))
 
     @with_display_lock
     def power_down(self):
-        # Save the working text (including the unfinished line) before anything else
-        lines = self.previous_lines + ([self.input_content] if self.input_content else [])
-        self.save_previous_lines(self.cache_file_path, lines)
+        # Save the working text (including the unfinished line) before anything
+        # else: to its file if it has a name, and always to the autosave
+        if self.current_file:
+            self.write_document(self.current_file)
+        else:
+            self.save_previous_lines(self.cache_file_path, self.current_lines())
 
         # Leave a message on screen: e-paper keeps showing it with the power off
         self.display_draw.rectangle((0, 0, 400, 300), fill=255)
@@ -686,8 +878,10 @@ class ZeroWriter:
         y_position = 270 - self.line_spacing  # leaves room for cursor input
 
         #Make a temp array from previous_lines. And then reverse it and display as usual.
-        current_line=max(0,len(self.previous_lines)-self.lines_on_screen*self.scrollindex)
-        temp=self.previous_lines[current_line:current_line+self.lines_on_screen]
+        # While a prompt covers the typing line, show that line above it instead
+        source = self.current_lines() if self.prompt is not None else self.previous_lines
+        current_line=max(0,len(source)-self.lines_on_screen*self.scrollindex)
+        temp=source[current_line:current_line+self.lines_on_screen]
         # print(temp)# to debug if you change the font parameters (size, chars per line, etc)
 
         for line in reversed(temp[-self.lines_on_screen:]):
@@ -762,25 +956,6 @@ class ZeroWriter:
         if e.name == 'shift': #if shift is released
             self.shift_active = False
 
-    def save_file(self):
-        timestamp = time.strftime("%m%d")  # Format: MMDD
-        prefix = ''.join(self.previous_lines)[:20]
-        alphanum_prefix = ''.join(ch for ch in prefix if ch.isalnum())
-        filename = os.path.join(os.path.dirname(__file__), 'data', f'{timestamp}_{alphanum_prefix}.txt')
-        self.previous_lines.append(self.input_content)
-        self.save_previous_lines(filename, self.previous_lines)
-        self.save_previous_lines(self.cache_file_path, self.previous_lines)
-        self.input_content = self.previous_lines.pop(len(self.previous_lines)-1)
-        self.consolemsg("[Saved]")
-
-    def save_as_file(self, userinput):
-        self.hide_menu
-        self.hide_child_menu
-        filename = os.path.join(os.path.dirname(__file__), 'data', f'{userinput}.txt')
-        self.save_previous_lines(filename, self.previous_lines)
-        self.menu.consolemsg("[Save As: ]" + f'{userinput}.txt')
-        #self.consolemsg("[Save As: ]" + f'{userinput}.txt')
-
     def set_gmail_id(self, userinput):
         try:
             GmailCredentials.write_gmail_username(userinput)
@@ -806,6 +981,10 @@ class ZeroWriter:
             self.control_active = True
         if e.name == 'shift': #if shift is pressed
             self.shift_active = True
+
+        if self.prompt is not None:     # answering "Name it:" etc. at the bottom of the editor
+            self.handle_prompt_key(e)
+            return
 
         if self.menu.inputMode:
             if len(e.name)==1:
@@ -973,6 +1152,16 @@ class ZeroWriter:
       exit(0)
       
     def loop(self):
+        if self.prompt is not None:
+            # A prompt is open: keep the editor behind it, and the prompt on top
+            if self.needs_display_update and not self.display_updating:
+                self.update_display()
+                self.prompt_dirty = True
+            if self.prompt_dirty:
+                self.draw_prompt()
+            self.check_keyboard()
+            return
+
         if self.doReset:
             self.epd.init()
             self.epd.Clear()
@@ -998,6 +1187,7 @@ class ZeroWriter:
     def run(self):
         self.started_at = time.time()
         self.load_file_into_previous_lines("cache.txt")
+        self.restore_current_file()
         # Start on the home menu rather than straight in the editor. Loading
         # asks for an editor redraw; drop it so it doesn't paint over the menu.
         self.needs_display_update = False
