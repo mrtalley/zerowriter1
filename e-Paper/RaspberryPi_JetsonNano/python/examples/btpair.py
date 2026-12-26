@@ -36,6 +36,25 @@ AGENT_PATH = '/org/zerowriter/agent'
 
 RETRY_AFTER = 15      # seconds before trying a device again after a failure
 KEYBOARD_ICON = 'input-keyboard'
+HID_SERVICE = '00001812'   # Bluetooth LE "Human Interface Device" service
+
+
+def looks_like_keyboard(d):
+    """Whether a device's BlueZ properties say it's a keyboard.
+
+    Many keyboards, especially Bluetooth LE ones and phone keyboard apps,
+    don't send an icon or appearance, only the HID service, so the icon
+    alone isn't enough. A device that does give an icon is trusted on it,
+    so a mouse or game controller that says what it is is left alone."""
+    icon = d.get('Icon')
+    if icon:
+        return icon == KEYBOARD_ICON
+    cls = d.get('Class')
+    if cls is not None:
+        # Classic Bluetooth class of device: major class 5 = peripheral,
+        # bit 6 of the minor class = keyboard
+        return (int(cls) >> 8) & 0x1F == 5 and bool(int(cls) & 0x40)
+    return any(str(u).lower().startswith(HID_SERVICE) for u in d.get('UUIDs', []))
 
 
 class _Agent(dbus.service.Object):
@@ -122,7 +141,7 @@ class KeyboardPairer:
         """Names of keyboards paired before, connected or not."""
         with self.lock:
             return [self._name(p) for p, d in self.devices.items()
-                    if d.get('Paired') and d.get('Icon') == KEYBOARD_ICON]
+                    if d.get('Paired') and looks_like_keyboard(d)]
 
     # ---- GLib thread ----
 
@@ -172,7 +191,7 @@ class KeyboardPairer:
     def _remember(self, path, props):
         with self.lock:
             d = self.devices.setdefault(path, {})
-            for key in ('Name', 'Alias', 'Icon', 'Paired', 'Connected', 'Trusted'):
+            for key in ('Name', 'Alias', 'Icon', 'Class', 'UUIDs', 'Paired', 'Connected', 'Trusted'):
                 if key in props:
                     d[key] = props[key]
 
@@ -197,7 +216,7 @@ class KeyboardPairer:
 
     def _on_props(self, iface, changed, invalidated, path=None):
         self._remember(path, changed)
-        if 'RSSI' in changed:
+        if 'RSSI' in changed or 'UUIDs' in changed:   # UUIDs can arrive after the first sighting
             self._consider(path)
 
     def _consider(self, path):
@@ -206,7 +225,7 @@ class KeyboardPairer:
         if not self.searching or self.busy:
             return
         d = self.devices.get(path, {})
-        if d.get('Icon') != KEYBOARD_ICON or d.get('Paired'):
+        if d.get('Paired') or not looks_like_keyboard(d):
             return
         if time.time() - self.failed_at.get(path, 0) < RETRY_AFTER:
             return
