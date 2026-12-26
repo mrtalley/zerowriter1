@@ -36,9 +36,19 @@ def wrap_text(draw, text, font, width):
 
 # Where documents live. ZEROWRITER_DATA_DIR overrides it (the tests use a
 # temporary folder so they never touch real writing).
+def fit_text(draw, text, width, font=None):
+    # Shorten text with "..." so it fits in width pixels
+    font = font or font24
+    if draw.textlength(text, font=font) <= width:
+        return text
+    while text and draw.textlength(text + "...", font=font) > width:
+        text = text[:-1]
+    return text.rstrip() + "..."
+
 DATA_DIR = (os.environ.get('ZEROWRITER_DATA_DIR')
             or os.path.join(os.path.dirname(os.path.abspath(__file__)), 'data'))
 CURRENT_MARKER = os.path.join(DATA_DIR, '.current')   # name of the open document
+ARCHIVE_DIR = os.path.join(DATA_DIR, 'archive')
 
 def clean_filename(raw):
     # Turn what was typed into a safe file name (without .txt), or "" if
@@ -75,12 +85,16 @@ class Menu:
         self.cursor_position = 0
         self.screenupdating = False
         self.inputlabel = "input"
+        self.drawn_input = None   # input line as last drawn
         self.ending_content=""
 
-    def addItem(self, text, action, callback, selectable=True):
-        # selectable=False: an information row the selection skips over
+    def addItem(self, text, action, callback, selectable=True, detail="", data=None):
+        # selectable=False: an information row the selection skips over.
+        # detail: short text shown right-aligned (e.g. a date). data: anything
+        # the caller wants back for this row (e.g. a file name).
         self.menu_items.append({'text': text, 'action': action, 'callback': callback,
-                                'selectable': selectable and text != ""})
+                                'selectable': selectable and text != "",
+                                'detail': detail, 'data': data})
 
     def addInfo(self, text, width=360):
         # Add text as unselectable rows, wrapped to fit
@@ -118,7 +132,7 @@ class Menu:
         visible_rows = 10
 
         if self.title:
-            self.display_draw.text((10, 8), self.title, font=font24, fill=0)
+            self.display_draw.text((10, 8), fit_text(self.display_draw, self.title, 380), font=font24, fill=0)
             self.display_draw.line((10, 34, 390, 34), fill=0)
             y_position = 44
             visible_rows = 8
@@ -131,8 +145,14 @@ class Menu:
         # Iterate over the range of menu items to display
         for index in range(start_index, end_index):
             prefix = self.selected_item == index and "> " or "  "  # Prefix for selected item
-            item_text = self.menu_items[index]['text']  # Get the text of the menu item
-            self.display_draw.text((10, y_position), prefix + item_text, font=font24, fill=0)
+            item = self.menu_items[index]
+            room = 380
+            if item['detail']:
+                detail_width = self.display_draw.textlength(item['detail'], font=font24)
+                self.display_draw.text((390 - detail_width, y_position), item['detail'], font=font24, fill=0)
+                room -= detail_width + 12
+            item_text = fit_text(self.display_draw, prefix + item['text'], room)
+            self.display_draw.text((10, y_position), item_text, font=font24, fill=0)
             y_position += 30  # Increment Y position for next menu item
 
         partial_buffer = self.epd.getbuffer(self.display_image)
@@ -162,8 +182,17 @@ class Menu:
 
     @with_display_lock
     def partial_update(self):
-        self.display_draw.rectangle((0, 270, 400, 300), fill=255)  # Clear display
         temp_content = self.inputlabel + ": " + self.input_content + self.ending_content
+        if temp_content == self.drawn_input:
+            return          # unchanged: the main loop calls this continuously
+        self.drawn_input = temp_content
+        # Cursor after the typed text; trim the start of long input to keep the end in view
+        typed = self.input_content
+        temp_content = self.inputlabel + ": " + typed + "|" + self.ending_content
+        while typed and self.display_draw.textlength(temp_content, font=font24) > 380:
+            typed = typed[1:]
+            temp_content = self.inputlabel + ": " + typed + "|" + self.ending_content
+        self.display_draw.rectangle((0, 270, 400, 300), fill=255)  # Clear display
         # Draw input line text
         self.display_draw.text((10, 270), str(temp_content), font=font24, fill=0)        
         partial_buffer = self.epd.getbuffer(self.display_image)
@@ -171,6 +200,7 @@ class Menu:
         time.sleep(delay)
 
     def getInput(self, prompt, callback):
+        self.drawn_input = None
         self.inputMode = True
         self.input_content = ""
         self.cursor_position = 0
@@ -240,6 +270,8 @@ class ZeroWriter:
         self.started_at = time.time()
         self.current_file = None      # path of the open document; None until it's named
         self.prompt = None            # one-line question at the bottom of the editor
+        self.reader = None            # Read view of a document, when open
+        self.files_view = None        # which Files screen is showing
         self.prompt_dirty = False
 
     def initialize(self):
@@ -263,8 +295,7 @@ class ZeroWriter:
         self.home_menu = self.menu
         self.populate_main_menu()
 
-        self.load_menu = Menu(self.display_draw, self.epd, self.display_image, title="Open a file")
-        self.populate_load_menu()
+        self.files_menu = Menu(self.display_draw, self.epd, self.display_image, title="Files")
 
         self.networks_menu = Menu(self.display_draw, self.epd, self.display_image, title="Wi-Fi")
         self.keyboards_menu = Menu(self.display_draw, self.epd, self.display_image, title="Keyboards")
@@ -317,12 +348,6 @@ class ZeroWriter:
         except Exception as e:
             print("error starting server...")
 
-    def show_load_menu(self):
-        self.parent_menu = self.menu
-        self.populate_load_menu()
-        self.menu = self.load_menu
-        self.menu.display()
-
     def show_networks_menu(self):
         self.parent_menu = self.menu
         self.populate_networks_menu()
@@ -350,7 +375,7 @@ class ZeroWriter:
         home.addItem("Write", lambda: self.hide_menu(), None)
         home.addItem("New document", lambda: self.new_file(), None)
         home.addItem("Save as...", lambda: self.save_as(), None)
-        home.addItem("Open a file", lambda: self.show_load_menu(), None)
+        home.addItem("Files", lambda: self.show_files(), None)
         home.addItem("", lambda: None, None)
         home.addItem("Wi-Fi: " + self.home_status[0], lambda: self.show_networks_menu(), None)
         home.addItem("Keyboard: " + self.home_status[1], lambda: self.show_keyboards_menu(), None)
@@ -547,45 +572,272 @@ class ZeroWriter:
 
         self.epd.display_Partial(self.epd.getbuffer(self.display_image))
 
-    def populate_load_menu(self):
-        self.load_menu.menu_items.clear()
-        data_folder_path = DATA_DIR
-        try:
-            files = [f for f in os.listdir(data_folder_path) if os.path.isfile(os.path.join(data_folder_path, f)) and f.endswith('.txt')]
-            files.sort(key=lambda x: os.path.getmtime(os.path.join(data_folder_path, x)), reverse=True)
+    # ---- Files ----
+    #
+    # Documents are plain .txt files in DATA_DIR; archived ones are in
+    # DATA_DIR/archive. The Files screens reuse one Menu, repopulated per view.
 
-            self.load_menu.addItem("<- Back | Del: ctrl+bkspc", self.hide_child_menu, None)
-            # No "cache.txt" entry: the autosave always holds what's open now,
-            # so opening it would change nothing.
-            for filename in files:
-                if filename != "cache.txt":
-                    self.load_menu.addItem(filename, lambda f=filename: self.open_file(f), None)
-        except Exception as e:
-            self.load_menu.addItem("Error: "+{e}, self.hide_child_menu, None)
-            print(f"Failed to list files in {data_folder_path}: {e}")
-
-    def move_to_archive(self):
-        selected_item = self.load_menu.menu_items[self.load_menu.selected_item]['text']
+    def list_documents(self, folder=None):
+        # [(file name, modified time)], newest first, without the autosave
+        folder = folder or DATA_DIR
         try:
-            if selected_item != "<- Back | Del: ctrl+bkspc":  # Ensure it's not a special menu item
-                selected_file = os.path.join(DATA_DIR, selected_item)
-                print(selected_file)
-                # Without the folder, shutil.move renamed the file to "archive"
-                archive_dir = os.path.join(DATA_DIR, 'archive')
-                os.makedirs(archive_dir, exist_ok=True)
-                target = os.path.join(archive_dir, selected_item)
-                if os.path.exists(target):        # don't replace an older archived copy
-                    target = target[:-4] + time.strftime(" %Y%m%d-%H%M%S") + ".txt"
-                shutil.move(selected_file, target)
-                if self.current_file == selected_file:
-                    self.set_current_file(None)   # its text stays open, unnamed
-                print(f"Moved {selected_item} to Archive folder.")
-                self.menu.consolemsg(f"Deleted {selected_item}.")
-                self.populate_load_menu()
-                self.menu.display()
-        except Exception as e:
-            self.menu.consolemsg(f"{e}.")
-            print(e)        
+            names = [f for f in os.listdir(folder) if f.endswith('.txt') and f != 'cache.txt'
+                     and os.path.isfile(os.path.join(folder, f))]
+        except OSError:
+            return []
+        docs = [(f, os.path.getmtime(os.path.join(folder, f))) for f in names]
+        return sorted(docs, key=lambda d: d[1], reverse=True)
+
+    @staticmethod
+    def short_date(mtime):
+        t = time.localtime(mtime)
+        now = time.localtime()
+        if t[:3] == now[:3]:
+            return time.strftime('%I:%M %p', t).lstrip('0').lower()   # today: "9:26 pm"
+        if t.tm_year == now.tm_year:
+            return time.strftime('%b ', t) + str(t.tm_mday)             # "Dec 25"
+        return time.strftime('%b %Y', t)                                # "Dec 2025"
+
+    def describe_document(self, path):
+        try:
+            with open(path) as f:
+                words = len(f.read().split())
+            when = time.localtime(os.path.getmtime(path))
+        except OSError:
+            return "Can't read this document."
+        saved = time.strftime('%b ', when) + str(when.tm_mday) + time.strftime(', %I:%M %p', when).replace(' 0', ' ')
+        text = "Saved %s. %d word%s." % (saved, words, "" if words == 1 else "s")
+        if path == self.current_file:
+            text += " Open now."
+        return text
+
+    def show_files(self, select=None):
+        self.parent_menu = self.home_menu
+        self.files_view = 'list'
+        m = self.files_menu
+        m.title = "Files"
+        m.menu_items.clear()
+        m.addItem("<- Back", self.hide_child_menu, None)
+        current = os.path.basename(self.current_file) if self.current_file else None
+        docs = self.list_documents()
+        for name, mtime in docs:
+            detail = "open" if name == current else self.short_date(mtime)
+            m.addItem(name[:-4], lambda n=name: self.show_document(n), None, detail=detail, data=name)
+        if not docs:
+            m.addItem("", None, None)
+            m.addInfo("No saved documents yet. While writing, press Ctrl+S to save one.")
+        archived = self.list_documents(ARCHIVE_DIR)
+        if archived:
+            m.addItem("", None, None)
+            m.addItem("Archive", lambda: self.show_archive(), None, detail=str(len(archived)))
+        rows = [i for i, item in enumerate(m.menu_items) if select and item['data'] == select]
+        m.selected_item = rows[0] if rows else (1 if docs else 0)
+        self.menu = m
+        self.menu_mode = True
+        m.display()
+
+    def show_document(self, name):
+        path = os.path.join(DATA_DIR, name)
+        if not os.path.isfile(path):
+            self.show_files()
+            return
+        self.files_view = 'document'
+        m = self.files_menu
+        m.title = name[:-4]
+        m.menu_items.clear()
+        m.addItem("<- Back", lambda: self.show_files(select=name), None)
+        m.addItem("Open", lambda: self.open_file(name), None)
+        m.addItem("Read", lambda: self.show_reader(path, back=lambda: self.show_document(name)), None)
+        m.addItem("Rename", lambda: self.start_rename(name),
+                  lambda: self.finish_rename(name, self.menu.input_content))
+        m.addItem("Archive", lambda: self.confirm_archive(name), None)
+        m.addItem("", None, None)
+        m.addInfo(self.describe_document(path))
+        m.selected_item = 1
+        m.display()
+
+    def confirm(self, title, no_label, on_no, yes_label, on_yes, info=None):
+        # Two-choice question in the Files screens, with the safe answer selected
+        self.files_view = 'confirm'
+        m = self.files_menu
+        m.title = title
+        m.menu_items.clear()
+        m.addItem(no_label, on_no, None)
+        m.addItem(yes_label, on_yes, None)
+        if info:
+            m.addItem("", None, None)
+            m.addInfo(info)
+        m.selected_item = 0
+        m.display()
+
+    # Rename: typed with the menu's own input line, not the editor prompt
+    def start_rename(self, name):
+        self.menu.getInput("New name", None)
+        self.menu.input_content = name[:-4]
+
+    def finish_rename(self, name, raw):
+        new = clean_filename(raw)
+        if not new or new.lower() == "cache":
+            self.menu.consolemsg("Please pick another name.")
+            self.show_document(name)
+            return
+        new_name = new + ".txt"
+        if new_name == name:
+            self.show_document(name)
+        elif os.path.exists(os.path.join(DATA_DIR, new_name)):
+            self.confirm("Replace %s?" % new, "No, keep both", lambda: self.show_document(name),
+                         "Yes, replace it", lambda: self.rename_document(name, new_name),
+                         info="There's already a document called %s. It will be moved to the Archive." % new)
+        else:
+            self.rename_document(name, new_name)
+
+    def rename_document(self, old_name, new_name):
+        src = os.path.join(DATA_DIR, old_name)
+        dst = os.path.join(DATA_DIR, new_name)
+        try:
+            if os.path.exists(dst):
+                self.archive_document(new_name)        # replaced, but not lost
+            os.rename(src, dst)
+        except OSError as e:
+            print("Rename failed:", e)
+            self.menu.consolemsg("Couldn't rename it.")
+            self.show_document(old_name)
+            return
+        if self.current_file == src:
+            self.set_current_file(dst)                 # keep writing in it
+        self.menu.consolemsg("Renamed to %s." % new_name[:-4])
+        self.show_document(new_name)
+
+    # Archive: a move into DATA_DIR/archive, undone with Restore
+    def confirm_archive(self, name):
+        self.confirm("Archive %s?" % name[:-4], "No, keep it", lambda: self.show_document(name),
+                     "Yes, archive it", lambda: self.do_archive(name),
+                     info="You can bring it back from Archive at the bottom of Files.")
+
+    def do_archive(self, name):
+        try:
+            self.archive_document(name)
+            self.menu.consolemsg("Archived %s." % name[:-4])
+        except OSError as e:
+            print("Archive failed:", e)
+            self.menu.consolemsg("Couldn't archive it.")
+        self.show_files()
+
+    def archive_document(self, name):
+        src = os.path.join(DATA_DIR, name)
+        os.makedirs(ARCHIVE_DIR, exist_ok=True)
+        target = os.path.join(ARCHIVE_DIR, name)
+        if os.path.exists(target):                     # don't replace an older archived copy
+            target = target[:-4] + time.strftime(" %Y%m%d-%H%M%S") + ".txt"
+        shutil.move(src, target)
+        if self.current_file == src:
+            self.set_current_file(None)                # its text stays open, unnamed
+
+    def show_archive(self, select=None):
+        self.files_view = 'archive'
+        m = self.files_menu
+        m.title = "Archive"
+        m.menu_items.clear()
+        m.addItem("<- Back", lambda: self.show_files(), None)
+        docs = self.list_documents(ARCHIVE_DIR)
+        for name, mtime in docs:
+            m.addItem(name[:-4], lambda n=name: self.show_archived(n), None,
+                      detail=self.short_date(mtime), data=name)
+        if not docs:
+            m.addItem("", None, None)
+            m.addInfo("The archive is empty.")
+        rows = [i for i, item in enumerate(m.menu_items) if select and item['data'] == select]
+        m.selected_item = rows[0] if rows else (1 if docs else 0)
+        m.display()
+
+    def show_archived(self, name):
+        path = os.path.join(ARCHIVE_DIR, name)
+        self.files_view = 'archived'
+        m = self.files_menu
+        m.title = name[:-4]
+        m.menu_items.clear()
+        m.addItem("<- Back", lambda: self.show_archive(select=name), None)
+        m.addItem("Restore", lambda: self.restore_document(name), None)
+        m.addItem("Read", lambda: self.show_reader(path, back=lambda: self.show_archived(name)), None)
+        m.addItem("", None, None)
+        m.addInfo(self.describe_document(path))
+        m.selected_item = 1
+        m.display()
+
+    def restore_document(self, name):
+        # Back into Files under its original name (without the timestamp added
+        # when a same-named copy was already archived); if that name is taken
+        # by then, restore as "name (2)" etc.
+        base = re.sub(r" \d{8}-\d{6}$", "", name[:-4])
+        target_name, n = base + ".txt", 2
+        while os.path.exists(os.path.join(DATA_DIR, target_name)):
+            target_name = "%s (%d).txt" % (base, n)
+            n += 1
+        try:
+            shutil.move(os.path.join(ARCHIVE_DIR, name), os.path.join(DATA_DIR, target_name))
+            self.menu.consolemsg("Restored %s." % target_name[:-4])
+        except OSError as e:
+            print("Restore failed:", e)
+            self.menu.consolemsg("Couldn't restore it.")
+        self.show_files(select=target_name)
+
+    # Read: page through a document without editing it
+    READER_LINES = 11
+
+    def show_reader(self, path, back):
+        try:
+            with open(path) as f:
+                raw_lines = f.read().splitlines()
+        except OSError:
+            self.menu.consolemsg("Can't read this document.")
+            back()
+            return
+        lines = []
+        for raw in raw_lines:
+            lines.extend(wrap_text(self.display_draw, raw, font24, 380))
+        while lines and not lines[-1].strip():
+            lines.pop()
+        self.reader = {'title': os.path.basename(path)[:-4], 'lines': lines, 'page': 0, 'back': back}
+        self.draw_reader()
+
+    def reader_pages(self):
+        return max(1, -(-len(self.reader['lines']) // self.READER_LINES))
+
+    @with_display_lock
+    def draw_reader(self):
+        r = self.reader
+        if r is None:
+            return
+        draw = self.display_draw
+        draw.rectangle((0, 0, 400, 300), fill=255)
+        page_label = "%d/%d" % (r['page'] + 1, self.reader_pages())
+        label_width = draw.textlength(page_label, font=font24)
+        draw.text((390 - label_width, 8), page_label, font=font24, fill=0)
+        draw.text((10, 8), fit_text(draw, r['title'], 370 - label_width), font=font24, fill=0)
+        draw.line((10, 34, 390, 34), fill=0)
+        start = r['page'] * self.READER_LINES
+        shown = r['lines'][start:start + self.READER_LINES]
+        if not r['lines']:
+            shown = ["(This document is empty.)"]
+        y = 44
+        for line in shown:
+            draw.text((10, y), fit_text(draw, line, 380), font=font24, fill=0)
+            y += 22
+        self.epd.display_Partial(self.epd.getbuffer(self.display_image))
+
+    def handle_reader_key(self, e):
+        r = self.reader
+        if e.name in ("right", "down", "space", "page down"):
+            if r['page'] < self.reader_pages() - 1:
+                r['page'] += 1
+                self.draw_reader()
+        elif e.name in ("left", "up", "page up"):
+            if r['page'] > 0:
+                r['page'] -= 1
+                self.draw_reader()
+        elif e.name in ("esc", "enter", "backspace"):
+            self.reader = None
+            r['back']()
 
     def populate_networks_menu(self):
         self.networks_menu.menu_items.clear()
@@ -831,6 +1083,12 @@ class ZeroWriter:
 
     def save_named(self, path, then=None):
         self.close_prompt()
+        if os.path.exists(path) and path != self.current_file:
+            # The person agreed to replace it: keep the old one in the Archive
+            try:
+                self.archive_document(os.path.basename(path))
+            except OSError as e:
+                print("Couldn't archive the replaced document:", e)
         self.set_current_file(path)
         self.write_document(path)
         self.consolemsg("[Saved]")
@@ -1100,17 +1358,22 @@ class ZeroWriter:
                 self.end_pairing()
             return
 
+        if self.reader is not None:     # Read view: page keys and back
+            self.handle_reader_key(e)
+            return
+
         if self.prompt is not None:     # answering "Name it:" etc. at the bottom of the editor
             self.handle_prompt_key(e)
             return
 
         if self.menu.inputMode:
-            if len(e.name)==1:
+            if len(e.name)==1 and not self.control_active:
                 if self.shift_active:
-                    char = keymaps.shift_mapping.get(e.name)
-                    self.menu.input_content += char
+                    self.menu.input_content += keymaps.shift_mapping.get(e.name, e.name)
                 else:
                     self.menu.input_content += e.name
+            if e.name=="space":
+                self.menu.input_content += " "
             if e.name=="backspace":
                 self.menu.input_content = self.menu.input_content[:-1]
             if e.name=="esc":
@@ -1133,8 +1396,11 @@ class ZeroWriter:
                 self.exit()
             elif e.name == "esc":
                 self.hide_menu()
-            elif e.name=="backspace" and self.menu==self.load_menu and self.control_active:
-                self.move_to_archive()
+            elif (e.name == "backspace" and self.control_active
+                  and self.menu is self.files_menu and self.files_view == 'list'):
+                row = self.menu.menu_items[self.menu.selected_item]
+                if row['data']:
+                    self.confirm_archive(row['data'])   # asks first
             elif e.name == "r" and self.control_active: #ctrl+r slow refresh
                 self.epd.init()
                 self.epd.Clear()

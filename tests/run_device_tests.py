@@ -334,6 +334,137 @@ def test_automatic_pairing_screen():
     check(not d.zw.pair_screen, "a keyboard dropping out later doesn't bring the screen back")
 
 
+def write_doc(name, text, age_minutes=0, folder=None):
+    folder = folder or DATA
+    os.makedirs(folder, exist_ok=True)
+    path = os.path.join(folder, name)
+    with open(path, 'w') as f:
+        f.write(text)
+    t = time.time() - age_minutes * 60
+    os.utime(path, (t, t))
+    return path
+
+
+def test_files():
+    fresh()
+    write_doc('Old.txt', 'old words here', age_minutes=600)
+    write_doc('Newer.txt', 'one two three four five', age_minutes=60)
+    d = Device()
+    check('Files' in d.rows() and 'Open a file' not in d.rows(), "home menu has Files instead of Open a file")
+    d.choose('Files')
+    check(d.menu.title == 'Files' and d.rows()[1:3] == ['Newer', 'Old'], "Files lists documents newest first: %s" % d.rows())
+    check(d.selected() == 'Newer', "the newest document is selected")
+    check(all(i['detail'] for i in d.menu.menu_items[1:3]), "each document shows when it was saved")
+
+    d.key('enter')
+    check(d.menu.title == 'Newer' and d.rows()[:5] == ['<- Back', 'Open', 'Read', 'Rename', 'Archive'],
+          "a document offers Open, Read, Rename, Archive")
+    check(any('5 words' in r for r in d.rows()), "the document screen shows its word count")
+
+    # Read: page through, then back
+    long_text = '\n'.join('line %d' % n for n in range(30))
+    write_doc('Newer.txt', long_text, age_minutes=60)
+    d.choose('Read')
+    check(d.zw.reader is not None and d.zw.reader_pages() == 3, "Read shows the document in pages (%d)" % d.zw.reader_pages())
+    d.key('right')
+    d.key('right')
+    d.key('right')
+    check(d.zw.reader['page'] == 2, "Right turns pages and stops at the last")
+    d.key('left')
+    check(d.zw.reader['page'] == 1, "Left goes back a page")
+    d.key('esc')
+    check(d.zw.reader is None and d.menu.title == 'Newer', "Esc leaves Read, back on the document")
+
+    # Rename
+    d.choose('Rename')
+    check(d.menu.inputMode and d.menu.input_content == 'Newer', "Rename offers the current name")
+    for _ in range(5):
+        d.key('backspace')
+    d.type('Fresh Name')
+    d.key('enter')
+    check(Device.files() == ['Fresh Name.txt', 'Old.txt'] and d.menu.title == 'Fresh Name',
+          "Rename renames the file (and can type spaces)")
+    d.choose('Rename')
+    for _ in range(10):
+        d.key('backspace')
+    d.type('Old')
+    d.key('enter')
+    check(d.menu.title == 'Replace Old?' and d.selected() == 'No, keep both', "renaming onto an existing name asks first")
+    d.choose('Yes, replace it')
+    check(Device.files() == ['Old.txt'] and os.listdir(zerowriter.ARCHIVE_DIR) == ['Old.txt'],
+          "replacing moves the other document to the Archive")
+
+    # Archive from the document screen
+    d.choose('Archive')
+    check(d.menu.title == 'Archive Old?' and d.selected() == 'No, keep it', "Archive asks first, No selected")
+    d.choose('Yes, archive it')
+    check(Device.files() == [] and d.menu.title == 'Files', "Yes archives it, back to Files")
+    archived = os.listdir(zerowriter.ARCHIVE_DIR)
+    check('Old.txt' in archived and len(archived) == 2,
+          "an archived copy with the same name isn't overwritten: %s" % archived)
+    check(d.rows()[-1] == 'Archive', "Files shows Archive when it has documents")
+
+    # Restore
+    d.choose('Archive')
+    check(d.menu.title == 'Archive' and len(d.rows()) == 3, "Archive lists archived documents")
+    d.key('enter')                                 # the newest: the timestamped copy
+    d.choose('Restore')
+    check(Device.files() == ['Old.txt'] and d.menu.title == 'Files',
+          "Restore brings it back under its original name: %s" % Device.files())
+    d.choose('Archive')
+    d.choose('Old')
+    d.choose('Restore')
+    check(sorted(Device.files()) == ['Old (2).txt', 'Old.txt'], "restoring onto a taken name adds (2): %s" % Device.files())
+
+    # Ctrl+Backspace in the list asks instead of archiving at once
+    d.zw.show_files(select='Old.txt')
+    d.ctrl('backspace')
+    check(d.menu.title == 'Archive Old?' and 'Old.txt' in Device.files(), "Ctrl+Backspace in Files asks first")
+    d.choose('No, keep it')
+    check(d.menu.title == 'Old' and 'Old.txt' in Device.files(), "No keeps it")
+
+
+def test_files_open_and_current():
+    fresh()
+    write_doc('Letter.txt', 'dear you', age_minutes=5)
+    d = Device()
+    d.key('esc')
+    d.type('unsaved thoughts')
+    d.key('esc')                                   # editor -> home
+    d.choose('Files')
+    d.choose('Letter')
+    d.choose('Open')
+    check(d.prompt() == ('Name this one first:', ''), "opening over unsaved text asks to name it first")
+    d.type('Thoughts')
+    d.key('enter')
+    check(d.current == 'Letter.txt' and d.zw.previous_lines == ['dear you']
+          and Device.body('Thoughts.txt') == 'unsaved thoughts', "then it saves that and opens the document")
+    d.key('esc')
+    d.choose('Files')
+    check([i['detail'] for i in d.menu.menu_items if i['data'] == 'Letter.txt'] == ['open'],
+          "the open document is marked open")
+    d.choose('Letter')
+    d.choose('Rename')
+    for _ in range(6):
+        d.key('backspace')
+    d.type('Note')
+    d.key('enter')
+    check(d.current == 'Note.txt', "renaming the open document keeps it open under the new name")
+    d.key('esc')                                   # Files -> editor
+    d.ctrl('s')
+    check(d.prompt() is None and Device.body('Note.txt') == 'dear you', "Ctrl+S then saves to the renamed file")
+    d.zw.save_as()
+    d.zw.loop()
+    for _ in range(4):
+        d.key('backspace')
+    d.type('Thoughts')
+    d.key('enter')
+    d.key('y')
+    check(d.current == 'Thoughts.txt' and Device.body('Thoughts.txt') == 'dear you'
+          and 'Thoughts.txt' in os.listdir(zerowriter.ARCHIVE_DIR),
+          "Save as onto an existing name keeps the old one in the Archive")
+
+
 def test_power_off_is_stubbed():
     fresh()
     d = Device()
