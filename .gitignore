@@ -6,3 +6,6 @@ __pycache__/
 
 # Backups left by patching
 *.orig
+
+# Per-device settings and sign-in details (never commit)
+e-Paper/RaspberryPi_JetsonNano/python/examples/config/

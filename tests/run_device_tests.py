@@ -20,14 +20,18 @@ import traceback
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 APP = os.path.join(REPO, 'e-Paper', 'RaspberryPi_JetsonNano', 'python', 'examples')
 DATA = tempfile.mkdtemp(prefix='zerowriter-test-')
+CONFIG = tempfile.mkdtemp(prefix='zerowriter-test-config-')
 os.environ['ZEROWRITER_DATA_DIR'] = DATA      # must be set before importing zerowriter
+os.environ['ZEROWRITER_CONFIG_DIR'] = CONFIG
 os.chdir(APP)                                 # fonts are loaded by relative path
 sys.path.insert(0, APP)
 
 import zerowriter                             # noqa: E402
+import gdrive                                 # noqa: E402
 from zerowriter import ZeroWriter             # noqa: E402
 
 assert zerowriter.DATA_DIR == DATA, "tests must not use the real data folder"
+assert zerowriter.CONFIG_DIR == CONFIG, "tests must not use the real config folder"
 
 EVENTS = []
 ZeroWriter.power_down = lambda self: EVENTS.append(('power_down',))
@@ -76,13 +80,18 @@ class Ev:
 class Device:
     """A ZeroWriter started the way run() starts it, with fakes plugged in."""
 
-    def __init__(self, keyboards=('Test Keyboard',), paired=()):
+    def __init__(self, keyboards=('Test Keyboard',), paired=(), google=None):
         self.kb = FakeKeyboard(keyboards)
         self.pairer = FakePairer(paired)
         zw = ZeroWriter()
         zw.epd = FakeEPD()
         zw.keyboard = self.kb
         zw.pairer = self.pairer
+        if google is not None:                     # Google Drive, talking to a fake Google
+            zw.drive = gdrive.GoogleDrive(CONFIG, DATA, zerowriter.ARCHIVE_DIR, request=google,
+                                          file_lock=zw.files_lock,
+                                          on_status=zw.on_drive_status,
+                                          on_remote_change=zw.on_drive_change)
         zw.initialize()
         zw.started_at = time.time()
         zw.load_file_into_previous_lines('cache.txt')
@@ -150,9 +159,10 @@ class Device:
 
 
 def fresh():
-    for entry in os.listdir(DATA):
-        path = os.path.join(DATA, entry)
-        shutil.rmtree(path) if os.path.isdir(path) else os.remove(path)
+    for folder in (DATA, CONFIG):
+        for entry in os.listdir(folder):
+            path = os.path.join(folder, entry)
+            shutil.rmtree(path) if os.path.isdir(path) else os.remove(path)
     EVENTS.clear()
 
 
@@ -465,6 +475,313 @@ def test_files_open_and_current():
           "Save as onto an existing name keeps the old one in the Archive")
 
 
+
+# ---------------------------------------------------------------- Google Drive
+
+import base64 as _b64
+import json as _json
+import urllib.parse as _up
+
+
+class FakeGoogle:
+    """Just enough of Google's sign-in and Drive API, in memory."""
+
+    EMAIL = 'writer@example.com'
+
+    def __init__(self):
+        self.files = {}           # id -> {name, mimeType, parents, text, modifiedTime, trashed}
+        self.approved = False     # the person entered the code
+        self.denied = False
+        self.offline = False
+        self.refresh_ok = True
+        self.revoked = []
+        self.calls = []
+        self._n = 0
+
+    def _id(self):
+        self._n += 1
+        return 'id%d' % self._n
+
+    def _touch(self, f):
+        self._n += 1
+        f['modifiedTime'] = '2026-12-25T10:%05d' % self._n
+
+    def edit(self, file_id, text):            # as if edited in Google Docs
+        self.files[file_id]['text'] = text
+        self._touch(self.files[file_id])
+
+    def named(self, name, folder=None):
+        found = [i for i, f in self.files.items() if f['name'] == name and not f['trashed']
+                 and (folder is None or folder in f['parents'])]
+        return found[0] if len(found) == 1 else (found or None)
+
+    def __call__(self, method, url, data=None, headers=None, timeout=30):
+        if self.offline:
+            raise gdrive.Offline('no network')
+        headers = headers or {}
+        parsed = _up.urlparse(url)
+        query = dict(_up.parse_qsl(parsed.query))
+        path = parsed.path
+        self.calls.append((method, path))
+        reply = lambda status, obj: (status, _json.dumps(obj).encode())
+        if url == gdrive.DEVICE_CODE_URL:
+            return reply(200, {'device_code': 'dev-code', 'user_code': 'ABC-DEF-GHIJ',
+                               'expires_in': 1800, 'interval': 0.01,
+                               'verification_url': 'https://www.google.com/device'})
+        if url == gdrive.TOKEN_URL:
+            form = dict(_up.parse_qsl(data.decode()))
+            if form['grant_type'] == 'refresh_token':
+                if self.refresh_ok:
+                    return reply(200, {'access_token': 'at2', 'expires_in': 3600})
+                return reply(400, {'error': 'invalid_grant'})
+            if self.denied:
+                return reply(403, {'error': 'access_denied'})
+            if not self.approved:
+                return reply(428, {'error': 'authorization_pending'})
+            payload = _b64.urlsafe_b64encode(_json.dumps({'email': self.EMAIL}).encode()).decode().rstrip('=')
+            return reply(200, {'access_token': 'at1', 'expires_in': 3600, 'refresh_token': 'rt',
+                               'id_token': 'x.%s.y' % payload})
+        if url.startswith(gdrive.REVOKE_URL):
+            self.revoked.append(dict(_up.parse_qsl(data.decode()))['token'])
+            return reply(200, {})
+        if not headers.get('Authorization', '').startswith('Bearer '):
+            return reply(401, {})
+        if path == '/upload/drive/v3/files' and method == 'POST':
+            boundary = headers['Content-Type'].split('boundary=')[1]
+            parts = data.decode().split('--' + boundary)
+            meta = _json.loads(parts[1].split('\r\n\r\n', 1)[1].rsplit('\r\n', 1)[0])
+            text = parts[2].split('\r\n\r\n', 1)[1].rsplit('\r\n', 1)[0]
+            fid = self._id()
+            self.files[fid] = {'name': meta['name'], 'mimeType': meta['mimeType'],
+                               'parents': meta.get('parents', []), 'text': text, 'trashed': False}
+            self._touch(self.files[fid])
+            return reply(200, {'id': fid, 'modifiedTime': self.files[fid]['modifiedTime']})
+        if path.startswith('/upload/drive/v3/files/') and method == 'PATCH':
+            f = self.files[path.rsplit('/', 1)[1]]
+            f['text'] = data.decode()
+            self._touch(f)
+            return reply(200, {'id': path.rsplit('/', 1)[1], 'modifiedTime': f['modifiedTime']})
+        if path == '/drive/v3/files' and method == 'POST':
+            meta = _json.loads(data)
+            fid = self._id()
+            self.files[fid] = {'name': meta['name'], 'mimeType': meta['mimeType'],
+                               'parents': meta.get('parents', []), 'text': '', 'trashed': False}
+            self._touch(self.files[fid])
+            return reply(200, {'id': fid})
+        if path.startswith('/drive/v3/files/'):
+            rest = path[len('/drive/v3/files/'):]
+            fid, _, action = rest.partition('/')
+            f = self.files.get(fid)
+            if f is None:
+                return reply(404, {'error': {'code': 404}})
+            if action == 'export':
+                return 200, ('\ufeff' + f['text'].replace('\n', '\r\n')).encode()
+            if method == 'GET':
+                return reply(200, {'id': fid, 'name': f['name'], 'modifiedTime': f['modifiedTime'],
+                                   'trashed': f['trashed'], 'parents': f['parents']})
+            if method == 'PATCH':
+                changes = _json.loads(data or b'{}')
+                if 'name' in changes:
+                    f['name'] = changes['name']
+                    self._touch(f)
+                if 'addParents' in query:
+                    f['parents'] = [p for p in f['parents'] if p != query.get('removeParents')]
+                    f['parents'].append(query['addParents'])
+                return reply(200, {'id': fid, 'modifiedTime': f['modifiedTime']})
+        return reply(400, {'error': 'unexpected %s %s' % (method, path)})
+
+
+def write_client():
+    with open(os.path.join(CONFIG, 'google_client.json'), 'w') as f:
+        _json.dump({'installed': {'client_id': 'test-id', 'client_secret': 'test-secret'}}, f)
+
+
+def wait_for(condition, seconds=3):
+    end = time.time() + seconds
+    while time.time() < end:
+        if condition():
+            return True
+        time.sleep(0.01)
+    return condition()
+
+
+def connected_device(google):
+    # A device signed in to the fake Google, the way the menu does it
+    write_client()
+    d = Device(google=google)
+    google.approved = True
+    d.choose('Google Drive')
+    d.choose('Connect')
+    wait_for(lambda: d.zw.drive.connected())
+    d.zw.drive_done_at = time.time() - 10
+    d.zw.loop()
+    return d
+
+
+def test_google_drive_menu_and_sign_in():
+    fresh()
+    d = Device()
+    check(not any(r.startswith('Google Drive') for r in d.rows()),
+          "no Google Drive row on a device without a sign-in ID")
+
+    write_client()
+    g = FakeGoogle()
+    d = Device(google=g)
+    rows = d.rows()
+    check('Google Drive' in rows and rows.index('Google Drive') == rows.index('Power off') - 1,
+          "home menu has Google Drive above Power off")
+    check([i['detail'] for i in d.menu.menu_items if i['text'] == 'Google Drive'] == ['Off'],
+          "the row says Off before connecting")
+    d.choose('Google Drive')
+    check(d.menu.title == 'Google Drive' and d.selected() == 'Connect', "Google Drive offers Connect")
+
+    d.choose('Connect')
+    check(wait_for(lambda: (d.zw.drive.signin or {}).get('state') == 'code'), "Connect gets a code from Google")
+    d.zw.loop()
+    check(d.zw.drive_screen and d.zw.drive.signin['user_code'] == 'ABC-DEF-GHIJ',
+          "the screen shows the code to enter at google.com/device")
+    d.key('a')
+    check(d.zw.drive_screen, "other keys don't leave the sign-in screen")
+    d.key('esc')
+    check(not d.zw.drive_screen and d.menu.title == 'Google Drive' and not d.zw.drive.connected(),
+          "Esc cancels and returns to the Google Drive menu")
+    time.sleep(0.1)
+    check(not d.zw.drive.connected(), "a cancelled sign-in doesn't connect later")
+
+    g.denied = True
+    d.choose('Connect')
+    check(wait_for(lambda: (d.zw.drive.signin or {}).get('state') == 'denied'), "declining on the phone is reported")
+    g.denied = False
+    g.approved = True
+    d.key('enter')
+    check(wait_for(lambda: d.zw.drive.connected()), "Enter tries again; approving connects")
+    d.zw.loop()
+    check(d.zw.drive_screen and d.zw.drive.signin['state'] == 'connected', "the screen says Connected")
+    token_file = os.path.join(CONFIG, 'google_token.json')
+    check(os.path.exists(token_file) and oct(os.stat(token_file).st_mode & 0o777) == '0o600',
+          "the sign-in is saved, readable only by its owner")
+    d.zw.drive_done_at = time.time() - 10
+    d.zw.loop()
+    check(not d.zw.drive_screen and d.rows()[1:3] == ['Sync now', 'Disconnect'],
+          "then it returns to the menu: Sync now, Disconnect")
+    check(any('writer@example.com' in r for r in d.rows()), "the menu shows which account is connected")
+
+    d.choose('Disconnect')
+    check(d.menu.title == 'Disconnect Google Drive?' and d.selected() == 'No, stay connected',
+          "Disconnect asks first, No selected")
+    d.choose('Yes, disconnect')
+    d.zw.drive.revoker.join(3)
+    check(not d.zw.drive.connected() and not os.path.exists(token_file) and g.revoked == ['rt'],
+          "Disconnect forgets the account here and cancels it with Google")
+    check(d.selected() == 'Connect', "back on Connect")
+
+
+def test_google_drive_sync():
+    fresh()
+    g = FakeGoogle()
+    d = connected_device(g)
+    drive = d.zw.drive
+    write_doc('Story.txt', 'hello\n')
+    write_doc('Shopping.txt', 'eggs\n')
+    check(drive.sync(), "sync finishes")
+    folder = g.named('ZeroWriter')
+    story = g.named('Story', folder)
+    check(isinstance(folder, str) and g.files[folder]['mimeType'] == gdrive.FOLDER_MIME,
+          "it makes a ZeroWriter folder")
+    check(isinstance(story, str) and g.files[story]['mimeType'] == gdrive.DOC_MIME
+          and g.files[story]['text'] == 'hello\n', "documents go up as Google Docs in that folder")
+    check(isinstance(g.named('Shopping', folder), str), "every document goes up")
+
+    count = len(g.files)
+    check(drive.sync() and len(g.files) == count, "syncing again adds nothing")
+    write_doc('Story.txt', 'hello again\n')
+    drive.sync()
+    check(g.files[story]['text'] == 'hello again\n' and len(g.files) == count,
+          "a change on the device updates the same Google Doc")
+
+    g.edit(story, 'edited on my phone\nsecond line\n')
+    drive.sync()
+    check(Device.body('Story.txt') == 'edited on my phone / second line', "a change in Drive comes down")
+    with open(os.path.join(DATA, 'Story.txt')) as f:
+        check('\r' not in f.read(), "it comes down as plain text with normal line endings")
+
+    write_doc('Story.txt', 'device version\n')
+    g.edit(story, 'phone version\n')
+    drive.sync()
+    check(Device.body('Story.txt') == 'device version' and g.files[story]['text'] == 'device version\n',
+          "changed in both places: the device's version is kept")
+    check(Device.body('Story (from Drive).txt') == 'phone version'
+          and isinstance(g.named('Story (from Drive)', folder), str),
+          "and the Drive version is kept as its own document")
+
+    d.zw.rename_document('Story.txt', 'Tale.txt')
+    drive.sync()
+    check(g.files[story]['name'] == 'Tale' and len(g.files) == count + 1,
+          "renaming on the device renames the same Google Doc")
+
+    d.zw.archive_document('Tale.txt')
+    drive.sync()
+    archive = g.named('Archive', folder)
+    check(isinstance(archive, str) and g.files[story]['parents'] == [archive] and not g.files[story]['trashed'],
+          "archiving moves the Google Doc to ZeroWriter/Archive")
+
+    shopping = g.named('Shopping', folder)
+    g.files[shopping]['trashed'] = True
+    drive.sync()
+    again = g.named('Shopping', folder)
+    check(isinstance(again, str) and again != shopping and Device.body('Shopping.txt') == 'eggs',
+          "a document removed from Drive is uploaded again from the device")
+
+    d.key('esc')
+    d.zw.menu = d.zw.home_menu
+    d.zw.populate_main_menu()
+    detail = [i['detail'] for i in d.zw.home_menu.menu_items if i['text'] == 'Google Drive'][0]
+    check(detail.endswith(('am', 'pm')), "the home row shows when it last synced (%s)" % detail)
+    d.zw.show_files()
+    d.choose('Shopping')
+    check(any('In Google Drive' in r for r in d.rows()), "Files says a document is in Google Drive")
+
+    g.offline = True
+    check(not drive.sync() and d.zw.drive_label() == 'No Wi-Fi', "without internet it waits (No Wi-Fi)")
+    g.offline = False
+
+    g.refresh_ok = False
+    drive.token['expires_at'] = 0
+    check(not drive.sync() and d.zw.drive_label() == 'Sign in' and not drive.connected(),
+          "if access is removed in the Google account, it asks to sign in again")
+    d.zw.show_drive()
+    check(d.selected() == 'Connect' and any('disconnected' in r for r in d.rows()),
+          "the Google Drive menu explains and offers Connect")
+
+
+def test_google_drive_open_document():
+    fresh()
+    g = FakeGoogle()
+    d = connected_device(g)
+    drive = d.zw.drive
+    write_doc('Letter.txt', 'dear you\n')
+    drive.sync()
+    letter = g.named('Letter')
+    d.zw.open_document('Letter.txt')
+    d.zw.hide_menu()
+    d.zw.last_key_time = time.time() - 60
+    g.edit(letter, 'dear you\nfrom the phone\n')
+    drive.sync()
+    check(d.zw.previous_lines == ['dear you', 'from the phone'] and Device.body('Letter.txt') == 'dear you / from the phone',
+          "the open document, with nothing unsaved, shows the Drive change")
+
+    d.type('not saved yet')
+    g.edit(letter, 'phone again\n')
+    drive.sync()
+    check(d.zw.input_content == 'not saved yet' and Device.body('Letter.txt') == 'dear you / from the phone',
+          "with unsaved typing, the open document isn't touched")
+    check(Device.body('Letter (from Drive).txt') == 'phone again', "and the Drive change is kept as its own document")
+    d.key('enter')
+    d.ctrl('s')
+    drive.sync()
+    check(g.files[letter]['text'] == 'dear you\nfrom the phone\nnot saved yet\n', "Ctrl+S then sends the device's text up")
+
+
 def test_power_off_is_stubbed():
     fresh()
     d = Device()
@@ -484,6 +801,7 @@ def main():
                 RESULTS.append((False, test.__name__ + ' crashed'))
     finally:
         shutil.rmtree(DATA, ignore_errors=True)
+        shutil.rmtree(CONFIG, ignore_errors=True)
     failed = [d for ok, d in RESULTS if not ok]
     print('\n%d checks, %d failed' % (len(RESULTS), len(failed)))
     return 1 if failed else 0

@@ -47,6 +47,20 @@ try:
   except ImportError as err:
     print("Bluetooth pairing unavailable:", err)
 
+  # Google Drive sync. Only on a device with a sign-in ID from Google Cloud
+  # in config/google_client.json; otherwise the menu doesn't offer it.
+  try:
+    import gdrive
+    import zerowriter
+    drive = gdrive.GoogleDrive(zerowriter.CONFIG_DIR, zerowriter.DATA_DIR, zerowriter.ARCHIVE_DIR,
+                               file_lock=zero_writer.files_lock,
+                               on_status=zero_writer.on_drive_status,
+                               on_remote_change=zero_writer.on_drive_change)
+    if drive.available():
+      zero_writer.drive = drive
+  except Exception as err:
+    print("Google Drive sync unavailable:", err)
+
   zero_writer.initialize()
   zero_writer.run()
 

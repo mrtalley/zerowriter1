@@ -49,6 +49,9 @@ DATA_DIR = (os.environ.get('ZEROWRITER_DATA_DIR')
             or os.path.join(os.path.dirname(os.path.abspath(__file__)), 'data'))
 CURRENT_MARKER = os.path.join(DATA_DIR, '.current')   # name of the open document
 ARCHIVE_DIR = os.path.join(DATA_DIR, 'archive')
+# Per-device settings and sign-ins; git ignores it
+CONFIG_DIR = (os.environ.get('ZEROWRITER_CONFIG_DIR')
+              or os.path.join(os.path.dirname(os.path.abspath(__file__)), 'config'))
 
 def clean_filename(raw):
     # Turn what was typed into a safe file name (without .txt), or "" if
@@ -272,6 +275,13 @@ class ZeroWriter:
         self.prompt = None            # one-line question at the bottom of the editor
         self.reader = None            # Read view of a document, when open
         self.files_view = None        # which Files screen is showing
+        self.files_lock = threading.RLock()   # document files: shared with the Drive sync
+        self.drive = None             # gdrive.GoogleDrive, set by main.py if this device has a sign-in ID
+        self.drive_screen = False     # "Connect Google Drive" screen is showing
+        self.drive_dirty = False      # sign-in progress changed; redraw that screen
+        self.drive_done_at = None     # when sign-in finished
+        self.drive_menu_dirty = False # sync status changed; redraw the Google Drive menu
+        self.drive_view = None        # which Google Drive screen is showing
         self.prompt_dirty = False
 
     def initialize(self):
@@ -299,6 +309,7 @@ class ZeroWriter:
 
         self.networks_menu = Menu(self.display_draw, self.epd, self.display_image, title="Wi-Fi")
         self.keyboards_menu = Menu(self.display_draw, self.epd, self.display_image, title="Keyboards")
+        self.drive_menu = Menu(self.display_draw, self.epd, self.display_image, title="Google Drive")
         self.populate_networks_menu()
 
         self.gmail_menu = Menu(self.display_draw, self.epd, self.display_image)
@@ -370,7 +381,7 @@ class ZeroWriter:
         # Gmail, QR code and the file server are left out until they're
         # reworked (email is planned as "Email this" in the file menu).
         home = self.home_menu
-        self.home_status = (self.get_ssid(), self.get_keyboard_label())
+        self.home_status = self.current_home_status()
         home.menu_items.clear()
         home.addItem("Write", lambda: self.hide_menu(), None)
         home.addItem("New document", lambda: self.new_file(), None)
@@ -379,7 +390,13 @@ class ZeroWriter:
         home.addItem("", lambda: None, None)
         home.addItem("Wi-Fi: " + self.home_status[0], lambda: self.show_networks_menu(), None)
         home.addItem("Keyboard: " + self.home_status[1], lambda: self.show_keyboards_menu(), None)
+        if self.drive:
+            home.addItem("Google Drive", lambda: self.show_drive(), None, detail=self.home_status[2])
         home.addItem("Power off", self.power_down, None)
+
+    def current_home_status(self):
+        return (self.get_ssid(), self.get_keyboard_label(),
+                self.drive_label() if self.drive else None)
 
     def refresh_home_status(self):
         # Wi-Fi and the keyboard often connect after the menu is drawn (at
@@ -391,7 +408,7 @@ class ZeroWriter:
                 or now - self.last_status_check < 5 or now - self.last_key_time < 2):
             return
         self.last_status_check = now
-        if (self.get_ssid(), self.get_keyboard_label()) != self.home_status:
+        if self.current_home_status() != self.home_status:
             selected = self.menu.selected_item
             self.populate_main_menu()
             self.menu.selected_item = selected
@@ -572,6 +589,170 @@ class ZeroWriter:
 
         self.epd.display_Partial(self.epd.getbuffer(self.display_image))
 
+    # ---- Google Drive ----
+    #
+    # gdrive.GoogleDrive does the syncing on its own thread; these screens
+    # show its status and run the sign-in.
+
+    def drive_label(self):
+        # Short status for the home menu row
+        st = self.drive.status()
+        state = st['state']
+        if state in ('off', 'unavailable'):
+            return "Off"
+        if state == 'signed_out':
+            return "Sign in"
+        if state == 'syncing':
+            return "Syncing"
+        if state == 'offline':
+            return "No Wi-Fi"
+        if state == 'error':
+            return "Error"
+        return self.short_date(st['last_sync']) if st.get('last_sync') else "On"
+
+    def on_drive_status(self):
+        # From the sync thread: the main loop redraws
+        self.drive_menu_dirty = True
+
+    def refresh_drive_menu(self):
+        if (not self.drive_menu_dirty or not self.menu_mode or self.menu is not self.drive_menu
+                or self.drive_screen or self.menu.inputMode or self.drive_view != 'main'
+                or time.time() - self.last_key_time < 1):
+            return
+        self.drive_menu_dirty = False
+        self.show_drive(selected=self.menu.selected_item)
+
+    def show_drive(self, selected=None):
+        self.parent_menu = self.home_menu
+        self.drive_view = 'main'
+        self.drive_menu_dirty = False
+        m = self.drive_menu
+        m.title = "Google Drive"
+        m.menu_items.clear()
+        m.addItem("<- Back", self.hide_child_menu, None)
+        st = self.drive.status()
+        if not self.drive.connected():
+            m.addItem("Connect", lambda: self.begin_drive_signin(), None)
+            m.addItem("", None, None)
+            if st['state'] == 'signed_out':
+                m.addInfo("Google Drive was disconnected. Connect again to keep syncing.")
+            else:
+                m.addInfo("Keeps your documents in a ZeroWriter folder in your Google Drive, "
+                          "where you can read and edit them in Google Docs.")
+            default = 1
+        else:
+            m.addItem("Sync now", lambda: self.drive_sync_now(), None)
+            m.addItem("Disconnect", lambda: self.confirm_drive_disconnect(), None)
+            m.addItem("", None, None)
+            if self.drive.email():
+                m.addInfo("Connected as %s." % self.drive.email())
+            if st['state'] == 'syncing':
+                m.addInfo("Syncing now...")
+            elif st['state'] == 'offline':
+                m.addInfo("Waiting for Wi-Fi.")
+            elif st['state'] == 'error':
+                m.addInfo("The last sync didn't finish. It will try again.")
+            elif st.get('last_sync'):
+                when = time.localtime(st['last_sync'])
+                m.addInfo("Last synced %s." % (time.strftime('%b ', when) + str(when.tm_mday)
+                          + time.strftime(', %I:%M %p', when).replace(' 0', ' ')))
+            default = 1
+        m.selected_item = selected if selected is not None and selected < len(m.menu_items) \
+            and m.menu_items[selected]['selectable'] else default
+        self.menu = m
+        self.menu_mode = True
+        m.display()
+
+    def drive_sync_now(self):
+        self.drive.request_sync(0)
+        self.menu.consolemsg("Syncing...")
+
+    def confirm_drive_disconnect(self):
+        self.drive_view = 'confirm'
+        m = self.drive_menu
+        m.title = "Disconnect Google Drive?"
+        m.menu_items.clear()
+        m.addItem("No, stay connected", lambda: self.show_drive(), None)
+        m.addItem("Yes, disconnect", lambda: self.disconnect_drive(), None)
+        m.addItem("", None, None)
+        m.addInfo("Your documents stay on this device and in your Google Drive. "
+                  "This device just stops syncing them.")
+        m.selected_item = 0
+        m.display()
+
+    def disconnect_drive(self):
+        self.drive.disconnect()
+        self.menu.consolemsg("Disconnected.")
+        self.show_drive()
+
+    def begin_drive_signin(self):
+        self.drive_screen = True
+        self.drive_done_at = None
+        self.menu = self.drive_menu        # Esc comes back here
+        self.menu_mode = True              # keep the editor from drawing over it
+        self.drive_dirty = True
+        self.drive.start_sign_in(self.on_drive_signin)
+
+    def on_drive_signin(self, info):
+        # From the sign-in thread
+        if info.get('state') == 'connected':
+            self.drive_done_at = time.time()
+        self.drive_dirty = True
+
+    def end_drive_signin(self):
+        self.drive.cancel_sign_in()
+        self.drive_screen = False
+        self.drive_done_at = None
+        self.show_drive()
+
+    @with_display_lock
+    def draw_drive_screen(self):
+        self.drive_dirty = False
+        info = self.drive.signin or {'state': 'requesting'}
+        state = info.get('state')
+        draw = self.display_draw
+        draw.rectangle((0, 0, 400, 300), fill=255)
+        draw.text((10, 8), "Connect Google Drive", font=font24, fill=0)
+        draw.line((10, 34, 390, 34), fill=0)
+
+        def paragraph(text, y, x=10, width=380, gap=6):
+            for line in wrap_text(draw, text, font24, width):
+                draw.text((x, y), line, font=font24, fill=0)
+                y += 22
+            return y + gap
+
+        if state == 'code':
+            y = paragraph("On your phone or computer, go to google.com/device and enter:", 46)
+            code = info['user_code']
+            x = (400 - draw.textlength(code, font=code_font)) // 2
+            draw.text((x, y + 2), code, font=code_font, fill=0)
+            qr = qrcode.QRCode(error_correction=qrcode.constants.ERROR_CORRECT_L, box_size=4, border=1)
+            qr.add_data(info.get('verification_url') or 'https://www.google.com/device')
+            qr.make(fit=True)
+            image = qr.make_image(fill_color="black", back_color="white").get_image().convert('1')
+            top = 300 - image.height - 6
+            self.display_image.paste(image, (10, top))
+            text_x = 10 + image.width + 14
+            y = paragraph("Or scan this to open the page.", top + 4, x=text_x, width=390 - text_x)
+            paragraph("Press Esc to cancel.", y, x=text_x, width=390 - text_x)
+        else:
+            messages = {
+                'requesting': "Getting a code from Google...",
+                'connected': "Connected%s. Your documents will start syncing now." % (
+                    " as " + info['email'] if info.get('email') else ""),
+                'offline': "Couldn't reach Google. Check that Wi-Fi is connected.",
+                'denied': "Access wasn't allowed, so Google Drive isn't connected.",
+                'expired': "The code expired before it was entered.",
+                'error': "Something went wrong while connecting.",
+            }
+            y = paragraph(messages.get(state, messages['requesting']), 48)
+            if state in ('offline', 'denied', 'expired', 'error'):
+                y = paragraph("Press Enter to try again, or Esc to go back.", y + 10)
+            elif state == 'requesting':
+                paragraph("Press Esc to cancel.", y + 10)
+
+        self.epd.display_Partial(self.epd.getbuffer(self.display_image))
+
     # ---- Files ----
     #
     # Documents are plain .txt files in DATA_DIR; archived ones are in
@@ -609,6 +790,8 @@ class ZeroWriter:
         text = "Saved %s. %d word%s." % (saved, words, "" if words == 1 else "s")
         if path == self.current_file:
             text += " Open now."
+        if self.drive and self.drive.connected() and os.path.basename(path) in self.drive.state['docs']:
+            text += " In Google Drive."
         return text
 
     def show_files(self, select=None):
@@ -703,6 +886,8 @@ class ZeroWriter:
             self.menu.consolemsg("Couldn't rename it.")
             self.show_document(old_name)
             return
+        if self.drive:
+            self.drive.renamed(old_name, new_name)
         if self.current_file == src:
             self.set_current_file(dst)                 # keep writing in it
         self.menu.consolemsg("Renamed to %s." % new_name[:-4])
@@ -729,7 +914,10 @@ class ZeroWriter:
         target = os.path.join(ARCHIVE_DIR, name)
         if os.path.exists(target):                     # don't replace an older archived copy
             target = target[:-4] + time.strftime(" %Y%m%d-%H%M%S") + ".txt"
-        shutil.move(src, target)
+        with self.files_lock:
+            shutil.move(src, target)
+        if self.drive:
+            self.drive.archived(name)
         if self.current_file == src:
             self.set_current_file(None)                # its text stays open, unnamed
 
@@ -776,6 +964,8 @@ class ZeroWriter:
         try:
             shutil.move(os.path.join(ARCHIVE_DIR, name), os.path.join(DATA_DIR, target_name))
             self.menu.consolemsg("Restored %s." % target_name[:-4])
+            if self.drive:
+                self.drive.request_sync()
         except OSError as e:
             print("Restore failed:", e)
             self.menu.consolemsg("Couldn't restore it.")
@@ -1007,10 +1197,38 @@ class ZeroWriter:
         except OSError:
             pass
 
+    def on_drive_change(self, name, text):
+        # From the sync thread, with files_lock held: a document changed in
+        # Drive. Fine to replace unless it's open here with edits not yet
+        # saved (or being typed in right now): then keep both.
+        if not self.current_file or os.path.basename(self.current_file) != name:
+            return True
+        saved = ''.join(line + '\n' for line in self.current_lines())
+        try:
+            with open(self.current_file) as f:
+                on_disk = f.read()
+        except OSError:
+            return False
+        if saved != on_disk or time.time() - self.last_key_time < 30 or self.prompt is not None:
+            return False
+        lines = text.split('\n')
+        if lines and lines[-1] == '':
+            lines.pop()
+        self.previous_lines = lines
+        self.input_content = ""
+        self.cursor_position = 0
+        self.scrollindex = 1
+        self.save_previous_lines(self.cache_file_path, lines)
+        if not self.menu_mode:
+            self.needs_display_update = True
+        return True
+
     def write_document(self, path):
         lines = self.current_lines()
         self.save_previous_lines(path, lines)
         self.save_previous_lines(self.cache_file_path, lines)
+        if self.drive:
+            self.drive.request_sync()
 
     def save_file(self):
         # Ctrl+S: save to the document's file; the first time, ask for a name
@@ -1159,6 +1377,17 @@ class ZeroWriter:
         else:
             self.save_previous_lines(self.cache_file_path, self.current_lines())
 
+        if self.drive and self.drive.connected():
+            # Send the last changes to Google Drive (if there's Wi-Fi)
+            self.display_draw.rectangle((0, 0, 400, 300), fill=255)
+            text = "Saving to Google Drive..."
+            x = (400 - self.display_draw.textlength(text, font=font24)) // 2
+            self.display_draw.text((x, 135), text, font=font24, fill=0)
+            self.epd.display_Partial(self.epd.getbuffer(self.display_image))
+            syncer = threading.Thread(target=self.drive.sync, daemon=True)
+            syncer.start()
+            syncer.join(20)
+
         # Leave a message on screen: e-paper keeps showing it with the power off
         self.display_draw.rectangle((0, 0, 400, 300), fill=255)
         for y, text in ((115, "ZeroWriter is off"), (155, "To turn it on, unplug it"), (180, "and plug it back in")):
@@ -1179,7 +1408,7 @@ class ZeroWriter:
           with open(file_path, 'a') as file:
               pass
           # Clear the file content before writing
-          with open(file_path, 'w') as file:
+          with self.files_lock, open(file_path, 'w') as file:
               print("Saving to file:", file_path)
               for line in lines:
                   file.write(line + '\n')
@@ -1356,6 +1585,14 @@ class ZeroWriter:
         if self.pair_screen:            # only Esc does anything, and only when opened from the menu
             if e.name == "esc" and self.pair_manual:
                 self.end_pairing()
+            return
+
+        if self.drive_screen:           # "Connect Google Drive": Esc, or Enter to retry
+            if e.name == "esc":
+                self.end_drive_signin()
+            elif e.name == "enter" and (self.drive.signin or {}).get('state') in (
+                    'offline', 'denied', 'expired', 'error'):
+                self.begin_drive_signin()
             return
 
         if self.reader is not None:     # Read view: page keys and back
@@ -1536,6 +1773,13 @@ class ZeroWriter:
       exit(0)
       
     def loop(self):
+        if self.drive_screen:
+            if self.drive_dirty:
+                self.draw_drive_screen()
+            if self.drive_done_at and time.time() - self.drive_done_at > 3:
+                self.end_drive_signin()
+            return
+
         if self.prompt is not None:
             # A prompt is open: keep the editor behind it, and the prompt on top
             if self.needs_display_update and not self.display_updating:
@@ -1567,11 +1811,14 @@ class ZeroWriter:
 
         self.check_keyboard()
         self.refresh_home_status()
+        self.refresh_drive_menu()
 
     def run(self):
         self.started_at = time.time()
         self.load_file_into_previous_lines("cache.txt")
         self.restore_current_file()
+        if self.drive:
+            self.drive.start()
         # Start on the home menu rather than straight in the editor. Loading
         # asks for an editor redraw; drop it so it doesn't paint over the menu.
         self.needs_display_update = False
