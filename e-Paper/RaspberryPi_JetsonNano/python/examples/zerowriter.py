@@ -74,15 +74,22 @@ class Menu:
         self.inputlabel = "input"
         self.ending_content=""
 
-    def addItem(self, text, action, callback):
-        self.menu_items.append({'text': text, 'action': action, 'callback': callback})
+    def addItem(self, text, action, callback, selectable=True):
+        # selectable=False: an information row the selection skips over
+        self.menu_items.append({'text': text, 'action': action, 'callback': callback,
+                                'selectable': selectable and text != ""})
+
+    def addInfo(self, text, width=360):
+        # Add text as unselectable rows, wrapped to fit
+        for line in wrap_text(self.display_draw, text, font24, width):
+            self.addItem(line, None, None, selectable=False)
 
     def _step(self, direction):
-        # Move the selection, skipping blank spacer rows
+        # Move the selection, skipping blank spacer rows and information rows
         count = len(self.menu_items)
         for _ in range(count):
             self.selected_item = (self.selected_item + direction) % count
-            if self.menu_items[self.selected_item]['text'] != "":
+            if self.menu_items[self.selected_item]['selectable']:
                 break
 
     def up(self):
@@ -96,7 +103,9 @@ class Menu:
         time.sleep(delay)
 
     def select(self):
-        self.menu_items[self.selected_item]['action']()
+        item = self.menu_items[self.selected_item]
+        if item['selectable'] and item['action']:
+            item['action']()
 
     @with_display_lock
     def display(self):
@@ -222,6 +231,9 @@ class ZeroWriter:
         self.pair_status = {'state': 'idle'}
         self.pair_dirty = False       # pair_status changed; redraw the screen
         self.had_keyboard = False     # a keyboard has connected since start-up
+        self.ignore_keyboards_until = 0  # after forgetting the keyboard in use
+        self.pair_manual = False      # pairing screen opened from the Keyboards menu
+        self.pair_done_at = None      # when a manual pairing finished
         self.started_at = time.time()
         self.current_file = None      # path of the open document; None until it's named
         self.prompt = None            # one-line question at the bottom of the editor
@@ -252,6 +264,7 @@ class ZeroWriter:
         self.populate_load_menu()
 
         self.networks_menu = Menu(self.display_draw, self.epd, self.display_image, title="Wi-Fi")
+        self.keyboards_menu = Menu(self.display_draw, self.epd, self.display_image, title="Keyboards")
         self.populate_networks_menu()
 
         self.gmail_menu = Menu(self.display_draw, self.epd, self.display_image)
@@ -337,7 +350,7 @@ class ZeroWriter:
         home.addItem("Open a file", lambda: self.show_load_menu(), None)
         home.addItem("", lambda: None, None)
         home.addItem("Wi-Fi: " + self.home_status[0], lambda: self.show_networks_menu(), None)
-        home.addItem("Keyboard: " + self.home_status[1], lambda: None, None)
+        home.addItem("Keyboard: " + self.home_status[1], lambda: self.show_keyboards_menu(), None)
         home.addItem("Power off", self.power_down, None)
 
     def refresh_home_status(self):
@@ -364,28 +377,122 @@ class ZeroWriter:
         self.pair_dirty = True
 
     def check_keyboard(self):
-        # Show the pairing screen while no keyboard has connected since
-        # start-up, and leave it as soon as one does. A keyboard that drops
-        # out later (e.g. goes to sleep) doesn't bring the screen back: the
-        # writing stays on screen and the keyboard reconnects on a key press.
+        # Automatic: show the pairing screen while no keyboard has connected
+        # since start-up, and leave it as soon as one does. A keyboard that
+        # drops out later (e.g. goes to sleep) doesn't bring the screen back:
+        # the writing stays on screen and the keyboard reconnects on a key press.
+        # Manual ("Pair a new keyboard"): a keyboard is already connected, so
+        # stay until the new one has paired (or Esc).
         connected = getattr(self.keyboard, 'connected_keyboards', None)
         if connected is None or self.pairer is None:
             return
-        if connected():
+        have_keyboard = bool(connected())
+        if have_keyboard and time.time() >= self.ignore_keyboards_until:
             self.had_keyboard = True
-            if self.pair_screen:
-                self.pair_screen = False
-                self.pairer.stop_search()
-                self.show_menu()
-            return
-        if (not self.pair_screen and not self.had_keyboard
+        if self.pair_screen:
+            if self.pair_manual:
+                if self.pair_status.get('state') == 'connected':
+                    if self.pair_done_at is None:
+                        self.pair_done_at = time.time()   # show "Connected" for a moment
+                    elif time.time() - self.pair_done_at > 2:
+                        self.end_pairing()
+                        return
+            elif have_keyboard:
+                self.end_pairing()
+                return
+        elif (not have_keyboard and not self.had_keyboard
                 and time.time() - self.started_at > KEYBOARD_GRACE_SECONDS):
-            self.pair_screen = True
-            self.menu_mode = True        # keep the editor from drawing over it
-            self.pair_dirty = True
-            self.pairer.start_search()
+            self.begin_pairing(manual=False)
         if self.pair_screen and self.pair_dirty:
             self.draw_pair_screen()
+
+    def begin_pairing(self, manual):
+        self.pair_screen = True
+        self.pair_manual = manual
+        self.pair_done_at = None
+        self.pair_status = {'state': 'searching'}
+        self.menu_mode = True            # keep the editor from drawing over it
+        self.pair_dirty = True
+        self.pairer.start_search()
+
+    def end_pairing(self):
+        manual = self.pair_manual
+        self.pair_screen = False
+        self.pair_manual = False
+        self.pair_done_at = None
+        self.pairer.stop_search()
+        if manual:
+            self.show_keyboards_list(selected=1)   # back on "Pair a new keyboard"
+        else:
+            self.show_menu()
+
+    # ---- Keyboards menu (Bluetooth) ----
+
+    def show_keyboards_menu(self):
+        self.parent_menu = self.home_menu
+        self.show_keyboards_list()
+
+    def show_keyboards_list(self, selected=0):
+        m = self.keyboards_menu
+        m.title = "Keyboards"
+        m.menu_items.clear()
+        m.selected_item = selected
+        m.addItem("<- Back", self.hide_child_menu, None)
+        if self.pairer is None:
+            m.addItem("", None, None)
+            m.addInfo("Bluetooth isn't available, so keyboards can't be paired here.")
+        else:
+            m.addItem("Pair a new keyboard", lambda: self.begin_pairing(manual=True), None)
+            m.addItem("", None, None)
+            keyboards = self.pairer.keyboards()
+            for kb in keyboards:
+                label = kb['name'] + ("  (connected)" if kb['connected'] else "")
+                m.addItem(label, lambda kb=kb: self.show_keyboard_detail(kb), None)
+            if not keyboards:
+                m.addInfo("No keyboards paired yet.")
+        self.menu = m
+        self.menu_mode = True
+        m.display()
+
+    def show_keyboard_detail(self, kb):
+        m = self.keyboards_menu
+        m.title = kb['name']
+        m.menu_items.clear()
+        m.selected_item = 0
+        m.addItem("<- Back", self.show_keyboards_list, None)
+        m.addItem("Forget this keyboard", lambda: self.confirm_forget(kb), None)
+        m.addItem("", None, None)
+        if kb['connected']:
+            m.addInfo("Connected.")
+        else:
+            m.addInfo("Not connected. Press a key on it to wake it up.")
+        m.display()
+
+    def confirm_forget(self, kb):
+        m = self.keyboards_menu
+        m.title = "Forget %s?" % kb['name']
+        m.menu_items.clear()
+        m.selected_item = 0
+        m.addItem("No, keep it", lambda: self.show_keyboard_detail(kb), None)
+        m.addItem("Yes, forget it", lambda: self.forget_keyboard(kb), None)
+        m.addItem("", None, None)
+        if kb['connected']:
+            m.addInfo("This is the keyboard you're using. To use it again, you'll need to pair it again.")
+        else:
+            m.addInfo("To use it again, you'll need to pair it again.")
+        m.display()
+
+    def forget_keyboard(self, kb):
+        self.pairer.forget(kb['path'])
+        if kb['connected']:
+            # Probably the only keyboard: if none is left once it has gone,
+            # bring up the pairing screen a few seconds from now.
+            # (It stays listed for a moment while it disconnects; ignore that.)
+            self.had_keyboard = False
+            self.ignore_keyboards_until = time.time() + 3
+            self.started_at = time.time() - KEYBOARD_GRACE_SECONDS + 4
+        self.menu.consolemsg("Forgot %s." % kb['name'])
+        self.show_keyboards_list()
 
     @with_display_lock
     def draw_pair_screen(self):
@@ -417,7 +524,10 @@ class ZeroWriter:
                 centered("%d of %d typed" % (entered, len(status['code'])), y + 70)
         else:
             paired = self.pairer.paired_keyboards()
-            if paired:
+            if self.pair_manual:
+                y = paragraph("Turn on the new keyboard and put it in pairing mode.", 48)
+                y = paragraph("Press Esc to cancel.", y)
+            elif paired:
                 y = paragraph("Press a key on your keyboard (%s) to wake it up." % paired[0], 48)
                 y = paragraph("Or, to use a new keyboard, turn it on and put it in pairing mode.", y)
             else:
@@ -981,6 +1091,11 @@ class ZeroWriter:
             self.control_active = True
         if e.name == 'shift': #if shift is pressed
             self.shift_active = True
+
+        if self.pair_screen:            # only Esc does anything, and only when opened from the menu
+            if e.name == "esc" and self.pair_manual:
+                self.end_pairing()
+            return
 
         if self.prompt is not None:     # answering "Name it:" etc. at the bottom of the editor
             self.handle_prompt_key(e)

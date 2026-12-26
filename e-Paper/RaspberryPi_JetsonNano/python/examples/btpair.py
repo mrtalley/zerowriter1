@@ -57,6 +57,18 @@ def looks_like_keyboard(d):
     return any(str(u).lower().startswith(HID_SERVICE) for u in d.get('UUIDs', []))
 
 
+def offers_hid(d):
+    # HID over classic Bluetooth (0x1124) or Bluetooth LE (0x1812)
+    return any(str(u).lower()[:8] in ('00001124', HID_SERVICE) for u in d.get('UUIDs', []))
+
+
+def is_paired_keyboard(d):
+    """For listing what's already paired. Looser than looks_like_keyboard:
+    phone keyboard apps pair as the phone itself (icon "phone") and only
+    the HID service shows they're a keyboard."""
+    return bool(d.get('Paired')) and (looks_like_keyboard(d) or offers_hid(d))
+
+
 class _Agent(dbus.service.Object):
     """Answers BlueZ's pairing questions. Registered as "DisplayOnly": the
     device can show a code but can't take input, so a keyboard is always
@@ -116,6 +128,7 @@ class KeyboardPairer:
         self.error = None
         self.searching = False
         self.busy = None              # D-Bus path of the device being paired
+        self.pairing_name = None      # its name as shown on screen
         self.failed_at = {}           # path -> time of last failure
         self.devices = {}             # path -> Device1 properties we track
         self.lock = threading.Lock()
@@ -139,9 +152,21 @@ class KeyboardPairer:
 
     def paired_keyboards(self):
         """Names of keyboards paired before, connected or not."""
+        return [k['name'] for k in self.keyboards()]
+
+    def keyboards(self):
+        """Paired keyboards: [{'path', 'name', 'connected'}], connected first."""
         with self.lock:
-            return [self._name(p) for p, d in self.devices.items()
-                    if d.get('Paired') and looks_like_keyboard(d)]
+            found = [{'path': p, 'name': self._name(p), 'connected': bool(d.get('Connected'))}
+                     for p, d in self.devices.items()
+                     if is_paired_keyboard(d)]
+        return sorted(found, key=lambda k: (not k['connected'], k['name'].lower()))
+
+    def forget(self, path):
+        """Unpair a keyboard. It disconnects, and would have to be paired again."""
+        with self.lock:
+            self.devices.pop(path, None)       # drop from lists straight away
+        GLib.idle_add(self._forget, path)
 
     # ---- GLib thread ----
 
@@ -237,6 +262,7 @@ class KeyboardPairer:
     def _pair(self, path):
         self.busy = path
         name = self._name(path)
+        self.pairing_name = name       # what the screen calls it
         print('btpair: pairing with', name)
         self._set_status('pairing', name=name)
         self._stop_discovery()              # pairing is slower while scanning
@@ -245,12 +271,21 @@ class KeyboardPairer:
                                 timeout=90)
 
     def _paired(self, path):
-        name = self._name(path)
+        name = self.pairing_name
         print('btpair: paired with', name)
+        props = self._device(path, PROPS_IFACE)
         try:
-            self._device(path, PROPS_IFACE).Set(DEVICE_IFACE, 'Trusted', dbus.Boolean(True))
+            props.Set(DEVICE_IFACE, 'Trusted', dbus.Boolean(True))
         except dbus.DBusException as err:
             print('btpair: could not trust', name, err)
+        # Some devices rename themselves once paired (a phone keyboard app
+        # becomes the phone's own name). Keep the name shown while pairing,
+        # so the Keyboards list shows something recognisable.
+        try:
+            props.Set(DEVICE_IFACE, 'Alias', dbus.String(name))
+            self._remember(path, {'Alias': name})
+        except dbus.DBusException as err:
+            print('btpair: could not keep the name', name, err)
         self._set_status('connecting', name=name)
 
         def connect_failed(err):
@@ -307,6 +342,14 @@ class KeyboardPairer:
             self.adapter.StopDiscovery()
         except dbus.DBusException:
             pass
+
+    def _forget(self, path):
+        try:
+            self.adapter.RemoveDevice(path)
+            print('btpair: forgot', path)
+        except dbus.DBusException as err:
+            print('btpair: could not forget %s: %s' % (path, err))
+        return False
 
     def _start_search(self):
         if not self.searching:
